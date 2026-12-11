@@ -1,20 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-技能覆盖分析大屏 - 优化版 (jineng_latest.py)
+技能覆盖分析大屏 - 综合增强版 (jineng_latest.py)
 =================================================
-相对 jineng0602.py 的主要优化：
-1. 【曲线对比修复】新增「趋势对比」视图：
-   - 员工总分对比 / 任务整体趋势 / 个人成长曲线 三张折线图
-   - 时间点严格按 年_月 / 年_Qn 时间顺序排序（不再按字符串乱序）
-   - 某时间点没有该员工时断开连线（不再强行连到 0 造成乱线）
-   - X 轴标签旋转 + TopN 过滤，解决标签拥挤重叠
-2. 【部门新增人员乱码修复】
-   - 所有文本统一做 Unicode NFKC 规范化 + 去除不可见控制字符
-   - 侧边栏提供「新增员工 / 新增技能项」功能，程序内写入（openpyxl UTF-8），
-     避免手工改 Excel 造成的编码/格式错乱
-   - 自动修复「时间点」列与工作表名不一致的历史数据
-3. 【数据健壮性】总和列自动重算、空值兜底、缺列自动补 0
-4. 【依赖精简】移除 streamlit-echarts / autorefresh / psutil，仅保留 plotly
+相对上一版的增强（只增不减）：
+1. 【横轴完整显示】任务整体趋势默认展示全部技能项，配 Plotly 底部滑块可缩放平移，
+   TopN 改为可选项（默认"全部"），不再截断
+2. 【员工任务完成曲线】新增：X=时间点，每人完成率% / 完成项数两条曲线口径
+3. 【个人改善分析】新增视图：任选员工+两个时间点，逐技能 Δ 条形图（红升绿降）、
+   提升/下降明细表、完成率变化卡片
+4. 【成长排行榜】新增视图：两个时间点之间全员总分变化排名
+5. 【部门对比】新增视图：分组平均分曲线 + 分组×技能均分热力图
+6. 【技能短板】新增视图：团队平均分最低的技能项排行
+7. 【数据导出】新增视图：一键下载当前 Excel 和合并 CSV（utf-8-sig，Excel 打开不乱码）
+8. 保留：人员排名 / 技能项分布 / 分数热力图 / 编辑数据 / 新增员工 / 新增技能 /
+   删除工作表 / 新建时间点 / 总和自动修复 / Unicode 防乱码清洗
 """
 
 import os
@@ -36,31 +35,18 @@ body, [data-testid="stAppViewContainer"]{
     background-color: #e6f7ff !important;
     color: #003366 !important;
 }
-[data-testid="stSidebar"]{
-    background-color: #d1e7f5 !important;
-}
+[data-testid="stSidebar"]{ background-color: #d1e7f5 !important; }
 div.stButton>button{
-    background-color: #4cc9f0 !important;
-    color: #000000 !important;
-    border-radius:10px;
-    height:40px;
-    font-weight:700;
-    margin:5px 0;
-    width:100%;
+    background-color: #4cc9f0 !important; color: #000000 !important;
+    border-radius:10px; height:40px; font-weight:700; margin:5px 0; width:100%;
 }
-div.stButton>button:hover{
-    background-color:#4895ef !important;
-    color:#ffffff !important;
-}
+div.stButton>button:hover{ background-color:#4895ef !important; color:#ffffff !important; }
 .metric-card{
-    background-color: #ffffff !important;
-    padding:20px;
-    border-radius:16px;
-    text-align:center;
-    box-shadow:0 0 15px rgba(0,0,0,0.08);
+    background-color: #ffffff !important; padding:16px; border-radius:16px;
+    text-align:center; box-shadow:0 0 15px rgba(0,0,0,0.08);
 }
-.metric-value{ font-size:36px; font-weight:800; color:#0066cc !important; }
-.metric-label{ font-size:14px; color:#336699 !important; }
+.metric-value{ font-size:32px; font-weight:800; color:#0066cc !important; }
+.metric-label{ font-size:13px; color:#336699 !important; }
 hr{ border:none; border-top:1px solid #bbd9f7; margin:16px 0; }
 </style>
 """
@@ -70,32 +56,26 @@ DEFAULT_FILE_NAME = "jixiao.xlsx"
 REQUIRED_COLS = ["明细", "员工", "自评值", "互评值", "分组", "时间点",
                  "自评值_数量总和", "互评值_数量总和"]
 
-# 折线图配色池（区分度高，按时间点顺序循环取色，颜色稳定不随机）
 LINE_COLORS = [
     "#e63946", "#2a9d8f", "#4361ee", "#f4a261", "#9b5de5",
     "#00b4d8", "#ef476f", "#06d6a0", "#8d6a9f", "#ff7b00",
-    "#3a86ff", "#8338ec", "#fb5607", "#06ffa5", "#b56576",
+    "#3a86ff", "#8338ec", "#fb5607", "#06a77d", "#b56576",
 ]
+COLOR_UP = "#e63946"    # 提升=红（国内习惯）
+COLOR_DOWN = "#2a9d8f"  # 下降=绿
 
 
 # ==================== 文本清洗（防乱码核心） ====================
 def clean_text(value) -> str:
-    """统一清洗文本：Unicode NFKC 规范化 + 去首尾空白 + 去不可见控制字符。
-
-    手工在 Excel/WPS/手机端录入中文名时常带入全角字符、零宽空格、
-    BOM 等不可见字符，导致同一个人被识别成两个、图表标签乱码。
-    """
+    """Unicode NFKC 规范化 + 去首尾空白 + 去不可见控制字符。"""
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return ""
-    s = str(value)
-    s = unicodedata.normalize("NFKC", s)
-    s = "".join(ch for ch in s if ch.isprintable() or ch in "\t ")
-    return s.strip()
+    s = unicodedata.normalize("NFKC", str(value))
+    return "".join(ch for ch in s if ch.isprintable() or ch in "\t ").strip()
 
 
 # ==================== 时间点排序 ====================
 def sheet_sort_key(name: str):
-    """把 2025_09 / 2026_Q1 之类的工作表名解析为可比较的时间元组。"""
     m = re.match(r"^\s*(\d{4})_(\d{1,2})\s*$", name)
     if m:
         return (int(m.group(1)), int(m.group(2)), 0)
@@ -105,18 +85,16 @@ def sheet_sort_key(name: str):
     return (9999, 99, name)
 
 
-# ==================== Excel 读写工具 ====================
+# ==================== Excel 读写 ====================
 def get_excel_writer(file_path: str) -> pd.ExcelWriter:
     return pd.ExcelWriter(file_path, engine="openpyxl")
 
 
 def normalize_sheet_df(df0: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
-    """把任意一张工作表规范化为标准长表，全部文本走 clean_text 防乱码。"""
     df0 = df0.copy()
     df0.columns = [clean_text(c) for c in df0.columns]
 
-    # 兼容旧的「分组表头」宽表格式
-    if not df0.empty and clean_text(df0.iloc[0, 0]) == "分组":
+    if not df0.empty and clean_text(df0.iloc[0, 0]) == "分组":  # 兼容旧宽表
         groups = [clean_text(g) for g in df0.iloc[0, 1:].tolist()]
         df0 = df0.drop(0).reset_index(drop=True)
         emp_cols = [c for c in df0.columns
@@ -128,7 +106,6 @@ def normalize_sheet_df(df0: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
         df0["分组"] = df0["员工"].map(group_map)
         df0["互评值"] = 0
 
-    # 补缺失列
     for col in ["明细", "员工", "分组"]:
         if col not in df0.columns:
             df0[col] = ""
@@ -136,19 +113,14 @@ def normalize_sheet_df(df0: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
         if col not in df0.columns:
             df0[col] = 0
 
-    # 文本清洗
     for col in ["明细", "员工", "分组"]:
         df0[col] = df0[col].map(clean_text)
     df0["分组"] = df0["分组"].replace("", "默认分组")
 
-    # 数值列
     for col in ["自评值", "互评值"]:
         df0[col] = pd.to_numeric(df0[col], errors="coerce").fillna(0)
 
-    # 时间点列强制与工作表名一致（修复 2026_03 表内写成 2025_03 这类历史错误）
-    df0["时间点"] = sheet_name
-
-    # 剔除无效行
+    df0["时间点"] = sheet_name  # 强制与表名一致
     df0 = df0[(df0["明细"] != "") & (df0["员工"] != "") & (df0["明细"] != "分数总和")]
     return df0.reset_index(drop=True)
 
@@ -163,17 +135,13 @@ def calc_score_sum(df: pd.DataFrame, score_col: str) -> pd.DataFrame:
 
 
 def calc_all_sum(df: pd.DataFrame) -> pd.DataFrame:
-    df = calc_score_sum(df, "自评值")
-    df = calc_score_sum(df, "互评值")
-    return df
+    return calc_score_sum(calc_score_sum(df, "自评值"), "互评值")
 
 
 def finalize_for_save(df: pd.DataFrame) -> pd.DataFrame:
-    """保存前整理列顺序并重算总和列。"""
     df = calc_all_sum(df)
     cols = [c for c in REQUIRED_COLS if c in df.columns]
-    extra = [c for c in df.columns if c not in cols]
-    return df[cols + extra]
+    return df[cols + [c for c in df.columns if c not in cols]]
 
 
 def save_all_sheets(file_path: str, frames: Dict[str, pd.DataFrame]):
@@ -183,7 +151,6 @@ def save_all_sheets(file_path: str, frames: Dict[str, pd.DataFrame]):
     st.cache_data.clear()
 
 
-# ==================== 数据加载 ====================
 @st.cache_data(ttl=300, show_spinner="正在加载数据...")
 def load_sheets(file_path: str) -> Tuple[List[str], Dict[str, pd.DataFrame]]:
     if not file_path or not os.path.exists(file_path):
@@ -196,8 +163,7 @@ def load_sheets(file_path: str) -> Tuple[List[str], Dict[str, pd.DataFrame]]:
                 df0 = pd.read_excel(xpd, sheet_name=s)
                 if df0.empty:
                     continue
-                df0 = df0.dropna(how="all")
-                frames[s] = normalize_sheet_df(df0, s)
+                frames[s] = normalize_sheet_df(df0.dropna(how="all"), s)
             except Exception as e:
                 st.sidebar.warning(f"表 {s} 读取失败已跳过: {e}")
         return sorted(frames.keys(), key=sheet_sort_key), frames
@@ -206,8 +172,7 @@ def load_sheets(file_path: str) -> Tuple[List[str], Dict[str, pd.DataFrame]]:
         return [], {}
 
 
-def get_merged_df(frames: Dict[str, pd.DataFrame], keys: List[str],
-                  groups: List[str]) -> pd.DataFrame:
+def get_merged_df(frames, keys, groups) -> pd.DataFrame:
     dfs = []
     for k in keys:
         df0 = frames.get(k)
@@ -216,22 +181,48 @@ def get_merged_df(frames: Dict[str, pd.DataFrame], keys: List[str],
         if groups:
             df0 = df0[df0["分组"].isin(groups)]
         dfs.append(df0)
-    if not dfs:
-        return pd.DataFrame()
-    return pd.concat(dfs, axis=0, ignore_index=True)
+    return pd.concat(dfs, axis=0, ignore_index=True) if dfs else pd.DataFrame()
 
 
-# ==================== 图表公共样式 ====================
-def base_layout(fig: go.Figure, height: int = 520) -> go.Figure:
+def filter_groups(df0: pd.DataFrame, groups: List[str]) -> pd.DataFrame:
+    return df0[df0["分组"].isin(groups)] if groups else df0
+
+
+# ==================== 分析辅助函数 ====================
+def emp_total(frames, t, groups, score_col) -> pd.Series:
+    """某时间点各员工总分"""
+    df0 = filter_groups(frames[t], groups)
+    return df0.groupby("员工")[score_col].sum()
+
+
+def emp_completion(frames, t, groups, score_col) -> pd.DataFrame:
+    """某时间点各员工 完成项数/总项数/完成率%（得分>0 视为已完成）"""
+    df0 = filter_groups(frames[t], groups)
+    n_tasks = df0["明细"].nunique()
+    done = df0[df0[score_col] > 0].groupby("员工")["明细"].nunique()
+    res = pd.DataFrame({"完成项数": done})
+    res["总项数"] = n_tasks
+    res["完成率%"] = (res["完成项数"] / n_tasks * 100).round(1) if n_tasks else 0.0
+    return res
+
+
+def base_layout(fig: go.Figure, height: int = 560) -> go.Figure:
     fig.update_layout(
-        template="plotly_white",
-        height=height,
+        template="plotly_white", height=height,
         font=dict(color="#003366"),
-        legend=dict(orientation="h", y=-0.25),
-        margin=dict(l=40, r=20, t=50, b=80),
+        legend=dict(orientation="h", y=-0.22),
+        margin=dict(l=40, r=20, t=50, b=100),
         hovermode="x unified",
     )
     return fig
+
+
+def two_time_picker(chosen_times, key_prefix, label1="基准时间点", label2="对比时间点"):
+    c1, c2 = st.columns(2)
+    t1 = c1.selectbox(label1, chosen_times, index=0, key=f"{key_prefix}_t1")
+    t2 = c2.selectbox(label2, chosen_times,
+                      index=len(chosen_times) - 1, key=f"{key_prefix}_t2")
+    return t1, t2
 
 
 # ==================== 页面主体 ====================
@@ -258,24 +249,22 @@ def main():
 
     sheets, sheet_frames = load_sheets(SAVE_FILE)
 
-    # ---------- 自动修复：总和列 ----------
+    # ---------- 自动修复总和列 ----------
     if sheet_frames:
         repaired = {sn: calc_all_sum(df0) for sn, df0 in sheet_frames.items()}
-        need_fix = any(not df0.equals(repaired[sn]) for sn, df0 in sheet_frames.items())
-        if need_fix:
+        if any(not df0.equals(repaired[sn]) for sn, df0 in sheet_frames.items()):
             try:
-                save_all_sheets(SAVE_FILE, {sn: repaired[sn] for sn in sheet_frames})
+                save_all_sheets(SAVE_FILE, repaired)
                 sheet_frames = repaired
                 st.sidebar.info("🔧 已自动重算所有表的数量总和")
             except Exception as e:
-                st.sidebar.warning(f"自动修复写回失败（只读模式继续）: {e}")
+                st.sidebar.warning(f"自动修复写回失败（只读继续）: {e}")
 
     # ---------- 侧边栏：新增时间点 ----------
     st.sidebar.markdown("---")
     st.sidebar.markdown("### ➕ 新增数据时间点")
     current_year = datetime.now().year
-    year = st.sidebar.selectbox("选择年份", list(range(current_year - 2, current_year + 3)),
-                                index=2)
+    year = st.sidebar.selectbox("选择年份", list(range(current_year - 2, current_year + 3)), index=2)
     mode = st.sidebar.radio("时间类型", ["月份", "季度"], horizontal=True)
     if mode == "月份":
         month = st.sidebar.selectbox("选择月份", list(range(1, 13)))
@@ -292,7 +281,6 @@ def main():
                 prev = [s for s in sheets if sheet_sort_key(s) < sheet_sort_key(new_sheet_name)]
                 if prev:
                     base_df = sheet_frames[prev[-1]].copy()
-                    base_df["时间点"] = new_sheet_name
                     st.sidebar.info(f"📋 继承上期数据: {prev[-1]}")
                 else:
                     base_df = pd.DataFrame(columns=["明细", "员工", "自评值", "互评值", "分组"])
@@ -304,7 +292,7 @@ def main():
             except Exception as e:
                 st.sidebar.error(f"❌ 创建失败: {e}")
 
-    # ---------- 侧边栏：人员 / 技能管理（防乱码核心入口） ----------
+    # ---------- 侧边栏：人员/技能管理 ----------
     if sheets:
         st.sidebar.markdown("---")
         st.sidebar.markdown("### 👥 人员 / 技能管理")
@@ -317,8 +305,7 @@ def main():
             grp_choice = st.selectbox("所属分组", exist_groups + ["＋新建分组"], key="new_emp_grp")
             new_grp = st.text_input("新分组名称", key="new_grp") if grp_choice == "＋新建分组" else grp_choice
             if st.button("确认新增员工", use_container_width=True):
-                emp = clean_text(new_emp)
-                grp = clean_text(new_grp) or "默认分组"
+                emp, grp = clean_text(new_emp), clean_text(new_grp) or "默认分组"
                 if not emp:
                     st.error("❌ 姓名不能为空")
                 elif emp in tdf["员工"].unique():
@@ -330,7 +317,7 @@ def main():
                     sheet_frames[target_sheet] = normalize_sheet_df(
                         pd.concat([tdf, add], ignore_index=True), target_sheet)
                     save_all_sheets(SAVE_FILE, sheet_frames)
-                    st.success(f"✅ 已在 {target_sheet} 新增 {emp}（{grp}），共 {len(tasks)} 行")
+                    st.success(f"✅ 已新增 {emp}（{grp}），共 {len(tasks)} 行")
                     st.rerun()
 
         with st.sidebar.expander("➕ 新增技能项（自动补齐全部员工行）", expanded=False):
@@ -340,14 +327,14 @@ def main():
                 if not task:
                     st.error("❌ 技能项不能为空")
                 elif task in tdf["明细"].unique():
-                    st.error(f"❌ 技能项已存在于 {target_sheet}")
+                    st.error("❌ 技能项已存在")
                 else:
                     emps = tdf[["员工", "分组"]].drop_duplicates()
                     add = emps.assign(明细=task, 自评值=0, 互评值=0)
                     sheet_frames[target_sheet] = normalize_sheet_df(
                         pd.concat([tdf, add], ignore_index=True), target_sheet)
                     save_all_sheets(SAVE_FILE, sheet_frames)
-                    st.success(f"✅ 已在 {target_sheet} 新增技能项「{task}」")
+                    st.success(f"✅ 已新增技能项「{task}」")
                     st.rerun()
 
         with st.sidebar.expander("🗑 删除时间工作表（不可恢复）", expanded=False):
@@ -368,124 +355,272 @@ def main():
     time_choice = st.sidebar.multiselect(
         "选择月份/季度（按时间顺序展示）", sheets,
         default=sheets[-2:] if len(sheets) >= 2 else sheets)
-
     all_groups = sorted({g for df0 in sheet_frames.values() for g in df0["分组"].unique()})
     selected_groups = st.sidebar.multiselect("选择分组", all_groups, default=all_groups)
-
     score_dimension = st.sidebar.radio(
         "分数维度", ["自评分数", "互评分数", "双维度对比"], horizontal=True, index=0)
     score_col = "自评值" if score_dimension == "自评分数" else "互评值"
 
-    view = st.sidebar.radio(
-        "切换视图",
-        ["趋势对比", "人员排名", "技能项分布", "分数热力图", "编辑数据"])
+    view = st.sidebar.radio("切换视图", [
+        "📈 趋势对比", "🌱 个人改善分析", "🏆 成长排行榜", "🏢 部门对比",
+        "📊 人员排名", "📋 技能项分布", "🔥 分数热力图", "⚠️ 技能短板",
+        "✏️ 编辑数据", "💾 数据导出",
+    ])
 
     df = get_merged_df(sheet_frames, time_choice, selected_groups)
 
     # ---------- 页面主体 ----------
     st.title("📊 技能覆盖分析大屏")
     st.markdown("---")
-
     if df.empty:
         st.warning("⚠️ 当前无可用数据，请检查文件与筛选条件")
         return
 
-    # 指标卡片
-    c1, c2, c3, c4 = st.columns(4)
+    # KPI 卡片
+    total_done = int((df[score_col] > 0).sum())
+    total_cells = len(df)
+    c1, c2, c3, c4, c5 = st.columns(5)
     for col, val, label in [
         (c1, df["员工"].nunique(), "参与人数"),
         (c2, df["明细"].nunique(), "技能项总数"),
         (c3, int(df["自评值"].sum()), "自评总分数"),
         (c4, int(df["互评值"].sum()), "互评总分数"),
+        (c5, f"{total_done / total_cells * 100:.1f}%" if total_cells else "-", "整体完成率"),
     ]:
         col.markdown(f'<div class="metric-card"><div class="metric-value">{val}</div>'
                      f'<div class="metric-label">{label}</div></div>', unsafe_allow_html=True)
     st.markdown("---")
 
     chosen_times = sorted([t for t in time_choice if t in sheet_frames], key=sheet_sort_key)
+    color_map = {t: LINE_COLORS[i % len(LINE_COLORS)] for i, t in enumerate(chosen_times)}
 
-    # ==================== 视图 1：趋势对比（曲线对比修复核心） ====================
-    if view == "趋势对比":
-        st.subheader("📈 趋势对比（曲线对比）")
-        if len(chosen_times) < 1:
+    # ==================== 视图：趋势对比（5 个曲线页签） ====================
+    if view == "📈 趋势对比":
+        st.subheader("📈 趋势对比")
+        if not chosen_times:
             st.info("请先在左侧选择至少 1 个时间点")
             return
 
-        sub = st.radio("对比口径", ["员工总分对比", "任务整体趋势", "个人成长曲线"],
-                       horizontal=True)
+        tab1, tab2, tab3, tab4, tab5 = st.tabs([
+            "👤 员工总分对比", "🧩 任务整体趋势", "📶 个人成长曲线",
+            "✅ 员工任务完成曲线", "🏢 部门均分曲线"])
 
-        # 每个时间点固定颜色（按时间顺序取色，不随机）
-        color_map = {t: LINE_COLORS[i % len(LINE_COLORS)] for i, t in enumerate(chosen_times)}
-
-        if sub == "员工总分对比":
-            # X=员工，一条线=一个时间点；员工按 分组+姓名 排序；缺席的时间点断开
+        with tab1:  # 员工总分对比：全员工完整显示
             emp_order = (df[["员工", "分组"]].drop_duplicates()
                          .sort_values(["分组", "员工"])["员工"].tolist())
             fig = go.Figure()
             for t in chosen_times:
-                tdf = sheet_frames[t]
-                if selected_groups:
-                    tdf = tdf[tdf["分组"].isin(selected_groups)]
-                totals = tdf.groupby("员工")[score_col].sum()
-                y = [float(totals.get(e)) if e in totals.index else None for e in emp_order]
+                totals = emp_total(sheet_frames, t, selected_groups, score_col)
+                y = [float(totals[e]) if e in totals.index else None for e in emp_order]
                 fig.add_trace(go.Scatter(
                     x=emp_order, y=y, name=t, mode="lines+markers",
-                    line=dict(color=color_map[t], width=3),
-                    marker=dict(size=8),
-                    connectgaps=False,  # 关键修复：缺席员工断线，不再画出误导性乱线
-                ))
-            fig.update_xaxes(title="员工", tickangle=-30)
+                    line=dict(color=color_map[t], width=3), marker=dict(size=8),
+                    connectgaps=False))
+            fig.update_xaxes(title="员工", tickangle=-35, rangeslider_visible=True)
             fig.update_yaxes(title="总分", rangemode="tozero")
-            st.plotly_chart(base_layout(fig, 560), use_container_width=True)
-            st.caption("💡 某时间点没有该员工时线条自动断开（表示当时未入职/未参与），不再强行连线。")
+            st.plotly_chart(base_layout(fig, 620), use_container_width=True)
+            st.caption("💡 某时间点没有该员工时线条自动断开（表示当时未参与）；底部滑块可缩放。")
 
-        elif sub == "任务整体趋势":
-            # X=技能项，一条线=一个时间点
-            topn = st.slider("展示总分最高的前 N 个技能项", 5, 60, 25)
+        with tab2:  # 任务整体趋势：默认全部技能 + 滑块缩放
             task_total = df.groupby("明细")[score_col].sum().sort_values(ascending=False)
-            task_order = task_total.head(topn).index.tolist()
+            topn_opt = st.selectbox("显示范围", ["全部"] + [10, 15, 20, 30],
+                                    index=0, key="task_topn")
+            task_order = (task_total.index.tolist() if topn_opt == "全部"
+                          else task_total.head(int(topn_opt)).index.tolist())
             fig = go.Figure()
             for t in chosen_times:
-                tdf = sheet_frames[t]
-                if selected_groups:
-                    tdf = tdf[tdf["分组"].isin(selected_groups)]
+                tdf = filter_groups(sheet_frames[t], selected_groups)
                 sums = tdf.groupby("明细")[score_col].sum()
-                y = [float(sums.get(k)) if k in sums.index else None for k in task_order]
+                y = [float(sums[k]) if k in sums.index else None for k in task_order]
                 fig.add_trace(go.Scatter(
                     x=task_order, y=y, name=t, mode="lines+markers",
-                    line=dict(color=color_map[t], width=3),
-                    marker=dict(size=7), connectgaps=False,
-                ))
-            fig.update_xaxes(title="技能项", tickangle=-45)
+                    line=dict(color=color_map[t], width=3), marker=dict(size=7),
+                    connectgaps=False))
+            fig.update_xaxes(title="技能项", tickangle=-45, rangeslider_visible=True)
             fig.update_yaxes(title="团队总分", rangemode="tozero")
-            st.plotly_chart(base_layout(fig, 620), use_container_width=True)
+            st.plotly_chart(base_layout(fig, 680), use_container_width=True)
+            st.caption(f"💡 当前显示全部 {len(task_order)} 个技能项；拖底部滑块可局部放大。")
 
-        else:  # 个人成长曲线
-            # X=时间点（时间顺序），一条线=一个员工 —— 真正的纵向成长对比
+        with tab3:  # 个人成长曲线
             all_emps = sorted(df["员工"].unique().tolist())
-            picked = st.multiselect("选择要对比的员工", all_emps, default=all_emps[:6])
-            if not picked:
+            picked = st.multiselect("选择要对比的员工", all_emps,
+                                    default=all_emps, key="growth_emps")
+            if picked:
+                fig = go.Figure()
+                for i, emp in enumerate(picked):
+                    y = []
+                    for t in chosen_times:
+                        sub = filter_groups(sheet_frames[t], selected_groups)
+                        sub = sub[sub["员工"] == emp]
+                        y.append(float(sub[score_col].sum()) if not sub.empty else None)
+                    fig.add_trace(go.Scatter(
+                        x=chosen_times, y=y, name=emp, mode="lines+markers",
+                        line=dict(color=LINE_COLORS[i % len(LINE_COLORS)], width=3),
+                        marker=dict(size=9), connectgaps=False))
+                fig.update_xaxes(title="时间点", type="category")
+                fig.update_yaxes(title="总分", rangemode="tozero")
+                st.plotly_chart(base_layout(fig, 600), use_container_width=True)
+            else:
                 st.info("请选择至少 1 名员工")
-                return
+
+        with tab4:  # 员工任务完成曲线（本次新增重点）
+            metric = st.radio("口径", ["完成率%", "完成项数"], horizontal=True, key="done_metric")
+            all_emps = sorted(df["员工"].unique().tolist())
+            picked = st.multiselect("选择员工", all_emps,
+                                    default=all_emps, key="done_emps")
+            if picked:
+                fig = go.Figure()
+                for i, emp in enumerate(picked):
+                    y = []
+                    for t in chosen_times:
+                        comp = emp_completion(sheet_frames, t, selected_groups, score_col)
+                        y.append(float(comp.loc[emp, metric]) if emp in comp.index else None)
+                    fig.add_trace(go.Scatter(
+                        x=chosen_times, y=y, name=emp, mode="lines+markers",
+                        line=dict(color=LINE_COLORS[i % len(LINE_COLORS)], width=3),
+                        marker=dict(size=9), connectgaps=False))
+                fig.update_xaxes(title="时间点", type="category")
+                fig.update_yaxes(title=metric, rangemode="tozero")
+                st.plotly_chart(base_layout(fig, 600), use_container_width=True)
+                st.caption("💡 完成 = 该技能得分 > 0；完成率 = 完成项数 ÷ 当期技能总项数。")
+            else:
+                st.info("请选择至少 1 名员工")
+
+        with tab5:  # 部门均分曲线
             fig = go.Figure()
-            for i, emp in enumerate(picked):
+            for i, g in enumerate(selected_groups):
                 y = []
                 for t in chosen_times:
                     tdf = sheet_frames[t]
-                    sub_df = tdf[tdf["员工"] == emp]
-                    y.append(float(sub_df[score_col].sum()) if not sub_df.empty else None)
+                    sub = tdf[tdf["分组"] == g]
+                    if sub.empty or sub["员工"].nunique() == 0:
+                        y.append(None)
+                    else:
+                        y.append(round(sub[score_col].sum() / sub["员工"].nunique(), 1))
                 fig.add_trace(go.Scatter(
-                    x=chosen_times, y=y, name=emp, mode="lines+markers",
+                    x=chosen_times, y=y, name=g, mode="lines+markers",
                     line=dict(color=LINE_COLORS[i % len(LINE_COLORS)], width=3),
-                    marker=dict(size=9), connectgaps=False,
-                ))
+                    marker=dict(size=10), connectgaps=False))
             fig.update_xaxes(title="时间点", type="category")
-            fig.update_yaxes(title="总分", rangemode="tozero")
+            fig.update_yaxes(title="人均总分", rangemode="tozero")
             st.plotly_chart(base_layout(fig, 560), use_container_width=True)
 
-    # ==================== 视图 2：人员排名 ====================
-    elif view == "人员排名":
-        st.subheader("📈 人员分数排名")
+    # ==================== 视图：个人改善分析 ====================
+    elif view == "🌱 个人改善分析":
+        st.subheader("🌱 个人技能改善分析")
+        if len(chosen_times) < 2:
+            st.info("请至少选择 2 个时间点进行对比")
+            return
+        all_emps = sorted(df["员工"].unique().tolist())
+        emp = st.selectbox("选择员工", all_emps)
+        t1, t2 = two_time_picker(chosen_times, "improve")
+
+        s1 = filter_groups(sheet_frames[t1], selected_groups)
+        s2 = filter_groups(sheet_frames[t2], selected_groups)
+        p1 = s1[s1["员工"] == emp].set_index("明细")[score_col]
+        p2 = s2[s2["员工"] == emp].set_index("明细")[score_col]
+        all_tasks = sorted(set(p1.index) | set(p2.index))
+        delta = pd.DataFrame({
+            t1: [float(p1.get(k, 0)) for k in all_tasks],
+            t2: [float(p2.get(k, 0)) for k in all_tasks],
+        }, index=all_tasks)
+        delta["变化"] = delta[t2] - delta[t1]
+
+        up = delta[delta["变化"] > 0]
+        down = delta[delta["变化"] < 0]
+        comp1 = float((p1 > 0).sum() / max(len(all_tasks), 1) * 100)
+        comp2 = float((p2 > 0).sum() / max(len(all_tasks), 1) * 100)
+
+        c1, c2, c3, c4 = st.columns(4)
+        for col, val, label in [
+            (c1, len(up), "📈 提升技能项"),
+            (c2, len(down), "📉 下降技能项"),
+            (c3, f"{delta['变化'].sum():+.0f}", "总分净变化"),
+            (c4, f"{comp1:.0f}% → {comp2:.0f}%", "完成率变化"),
+        ]:
+            col.markdown(f'<div class="metric-card"><div class="metric-value">{val}</div>'
+                         f'<div class="metric-label">{label}</div></div>',
+                         unsafe_allow_html=True)
+
+        changed = delta[delta["变化"] != 0].sort_values("变化", ascending=True)
+        if changed.empty:
+            st.info("两个时间点之间没有分数变化")
+        else:
+            fig = go.Figure(go.Bar(
+                y=changed.index.tolist(), x=changed["变化"].tolist(), orientation="h",
+                marker_color=[COLOR_UP if v > 0 else COLOR_DOWN for v in changed["变化"]],
+                text=[f"{v:+.0f}" for v in changed["变化"]], textposition="outside",
+            ))
+            fig.update_xaxes(title=f"分数变化（{t1} → {t2}）")
+            fig.update_layout(template="plotly_white",
+                              height=max(400, 36 * len(changed)),
+                              font=dict(color="#003366"),
+                              margin=dict(l=20, r=40, t=30, b=40))
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(delta.style.applymap(
+                lambda v: f"color:{COLOR_UP};font-weight:700" if v > 0 else
+                (f"color:{COLOR_DOWN};font-weight:700" if v < 0 else ""),
+                subset=["变化"]), use_container_width=True, height=320)
+
+    # ==================== 视图：成长排行榜 ====================
+    elif view == "🏆 成长排行榜":
+        st.subheader("🏆 全员成长排行榜")
+        if len(chosen_times) < 2:
+            st.info("请至少选择 2 个时间点进行对比")
+            return
+        t1, t2 = two_time_picker(chosen_times, "rank")
+        tot1 = emp_total(sheet_frames, t1, selected_groups, score_col)
+        tot2 = emp_total(sheet_frames, t2, selected_groups, score_col)
+        all_emps = sorted(set(tot1.index) | set(tot2.index))
+        rank = pd.DataFrame({
+            t1: [float(tot1.get(e, 0)) for e in all_emps],
+            t2: [float(tot2.get(e, 0)) for e in all_emps],
+        }, index=all_emps)
+        rank["成长值"] = rank[t2] - rank[t1]
+        rank = rank.sort_values("成长值", ascending=False)
+
+        fig = go.Figure(go.Bar(
+            x=rank.index.tolist(), y=rank["成长值"].tolist(),
+            marker_color=[COLOR_UP if v > 0 else (COLOR_DOWN if v < 0 else "#adb5bd")
+                          for v in rank["成长值"]],
+            text=[f"{v:+.0f}" for v in rank["成长值"]], textposition="outside",
+        ))
+        fig.update_xaxes(title="员工", tickangle=-30)
+        fig.update_yaxes(title=f"总分变化（{t1} → {t2}）")
+        st.plotly_chart(base_layout(fig, 540), use_container_width=True)
+        st.dataframe(rank, use_container_width=True)
+
+    # ==================== 视图：部门对比 ====================
+    elif view == "🏢 部门对比":
+        st.subheader("🏢 部门（分组）对比")
+        sel_groups = selected_groups or all_groups
+
+        st.markdown("**各分组 × 技能项 平均分热力图**（所选时间点汇总）")
+        g_pivot = df.pivot_table(index="分组", columns="明细", values=score_col,
+                                 aggfunc="mean", fill_value=0).round(2)
+        if not g_pivot.empty:
+            fig = go.Figure(data=go.Heatmap(
+                z=g_pivot.values, x=g_pivot.columns.tolist(), y=g_pivot.index.tolist(),
+                colorscale=[[0, "#e6f7ff"], [0.4, "#99c2ff"], [0.7, "#4cc9f0"], [1, "#0066cc"]],
+                text=g_pivot.values, texttemplate="%{text}",
+                hovertemplate="分组:%{y}<br>技能:%{x}<br>均分:%{z}<extra></extra>"))
+            fig.update_xaxes(tickangle=-45)
+            st.plotly_chart(base_layout(fig, 420), use_container_width=True)
+
+        st.markdown("**各分组员工总分箱线图**（看组内离散度）")
+        emp_tot = df.groupby(["分组", "员工"], as_index=False)[score_col].sum()
+        fig = go.Figure()
+        for i, g in enumerate(sel_groups):
+            sub = emp_tot[emp_tot["分组"] == g]
+            fig.add_trace(go.Box(y=sub[score_col], name=g,
+                                 marker_color=LINE_COLORS[i % len(LINE_COLORS)],
+                                 boxmean=True))
+        fig.update_yaxes(title="员工总分", rangemode="tozero")
+        st.plotly_chart(base_layout(fig, 500), use_container_width=True)
+
+    # ==================== 视图：人员排名 ====================
+    elif view == "📊 人员排名":
+        st.subheader("📊 人员分数排名")
         fig = go.Figure()
         if score_dimension == "双维度对比":
             emp_stats = (df.groupby("员工")[["自评值", "互评值"]].sum().reset_index()
@@ -501,30 +636,28 @@ def main():
             fig.add_trace(go.Bar(x=emp_stats["员工"], y=emp_stats[score_col],
                                  name=score_dimension, marker_color="#4cc9f0",
                                  text=emp_stats[score_col], textposition="outside"))
-        fig.update_xaxes(title="员工", tickangle=-30)
+        fig.update_xaxes(title="员工", tickangle=-30, rangeslider_visible=True)
         fig.update_yaxes(title="总分", rangemode="tozero")
-        st.plotly_chart(base_layout(fig, 520), use_container_width=True)
+        st.plotly_chart(base_layout(fig, 560), use_container_width=True)
 
-    # ==================== 视图 3：技能项分布 ====================
-    elif view == "技能项分布":
-        st.subheader("📋 各技能项分数分布")
+    # ==================== 视图：技能项分布 ====================
+    elif view == "📋 技能项分布":
+        st.subheader("📋 各技能项分数分布（全部技能项）")
         agg_df = df.groupby(["明细", "员工"], as_index=False)[[score_col]].sum()
         task_order = (agg_df.groupby("明细")[score_col].sum()
                       .sort_values(ascending=False).index.tolist())
         fig = go.Figure()
         for i, emp in enumerate(sorted(agg_df["员工"].unique())):
             sub = agg_df[agg_df["员工"] == emp].set_index("明细").reindex(task_order)
-            fig.add_trace(go.Bar(
-                x=task_order, y=sub[score_col].fillna(0), name=emp,
-                marker_color=LINE_COLORS[i % len(LINE_COLORS)],
-            ))
+            fig.add_trace(go.Bar(x=task_order, y=sub[score_col].fillna(0), name=emp,
+                                 marker_color=LINE_COLORS[i % len(LINE_COLORS)]))
         fig.update_layout(barmode="stack")
-        fig.update_xaxes(title="技能项", tickangle=-45)
+        fig.update_xaxes(title="技能项", tickangle=-45, rangeslider_visible=True)
         fig.update_yaxes(title="分数", rangemode="tozero")
-        st.plotly_chart(base_layout(fig, 640), use_container_width=True)
+        st.plotly_chart(base_layout(fig, 680), use_container_width=True)
 
-    # ==================== 视图 4：分数热力图 ====================
-    elif view == "分数热力图":
+    # ==================== 视图：分数热力图 ====================
+    elif view == "🔥 分数热力图":
         st.subheader("🔥 人员-技能项分数热力图")
         pivot_df = df.pivot_table(index="员工", columns="明细", values=score_col,
                                   aggfunc="sum", fill_value=0)
@@ -532,30 +665,40 @@ def main():
             st.info("暂无有效数据")
         else:
             fig = go.Figure(data=go.Heatmap(
-                z=pivot_df.values,
-                x=pivot_df.columns.tolist(),
-                y=pivot_df.index.tolist(),
-                colorscale=[[0, "#e6f7ff"], [0.4, "#99c2ff"],
-                            [0.7, "#4cc9f0"], [1, "#0066cc"]],
+                z=pivot_df.values, x=pivot_df.columns.tolist(), y=pivot_df.index.tolist(),
+                colorscale=[[0, "#e6f7ff"], [0.4, "#99c2ff"], [0.7, "#4cc9f0"], [1, "#0066cc"]],
                 text=pivot_df.values, texttemplate="%{text}",
-                hovertemplate="员工:%{y}<br>技能:%{x}<br>分数:%{z}<extra></extra>",
-            ))
+                hovertemplate="员工:%{y}<br>技能:%{x}<br>分数:%{z}<extra></extra>"))
             fig.update_xaxes(tickangle=-45)
-            st.plotly_chart(base_layout(fig, 700), use_container_width=True)
+            st.plotly_chart(base_layout(fig, 720), use_container_width=True)
 
-    # ==================== 视图 5：编辑数据 ====================
-    elif view == "编辑数据":
+    # ==================== 视图：技能短板 ====================
+    elif view == "⚠️ 技能短板":
+        st.subheader("⚠️ 团队技能短板分析")
+        n = st.slider("显示最薄弱的前 N 项", 5, 41, 15)
+        task_avg = (df.groupby("明细")[score_col].mean()
+                    .sort_values(ascending=True).head(n))
+        fig = go.Figure(go.Bar(
+            y=task_avg.index.tolist(), x=task_avg.values.round(2).tolist(),
+            orientation="h", marker_color="#f4a261",
+            text=task_avg.values.round(2), textposition="outside"))
+        fig.update_xaxes(title="团队平均分（越低越薄弱）", rangemode="tozero")
+        fig.update_layout(template="plotly_white", height=max(400, 40 * n),
+                          font=dict(color="#003366"),
+                          margin=dict(l=20, r=40, t=30, b=40))
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption("💡 建议优先针对这些技能项组织培训。")
+
+    # ==================== 视图：编辑数据 ====================
+    elif view == "✏️ 编辑数据":
         st.subheader("✏️ 编辑数据")
         if len(chosen_times) != 1:
             st.info("编辑模式下请只选择 1 个时间点")
             return
         t = chosen_times[0]
-        edit_df = sheet_frames[t].copy()
         edited = st.data_editor(
-            edit_df[["明细", "员工", "分组", "自评值", "互评值"]],
-            num_rows="dynamic", use_container_width=True, height=560,
-            key=f"editor_{t}",
-        )
+            sheet_frames[t][["明细", "员工", "分组", "自评值", "互评值"]],
+            num_rows="dynamic", use_container_width=True, height=560, key=f"editor_{t}")
         if st.button(f"💾 保存对 {t} 的修改", use_container_width=True):
             try:
                 edited["自评值"] = pd.to_numeric(edited["自评值"], errors="coerce").fillna(0)
@@ -566,6 +709,24 @@ def main():
                 st.rerun()
             except Exception as e:
                 st.error(f"❌ 保存失败: {e}")
+
+    # ==================== 视图：数据导出 ====================
+    elif view == "💾 数据导出":
+        st.subheader("💾 数据导出")
+        if os.path.exists(SAVE_FILE):
+            with open(SAVE_FILE, "rb") as f:
+                st.download_button("⬇️ 下载当前 Excel（jixiao.xlsx）", f.read(),
+                                   file_name=DEFAULT_FILE_NAME,
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                   use_container_width=True)
+        all_df = get_merged_df(sheet_frames, sheets, all_groups)
+        if not all_df.empty:
+            st.download_button(
+                "⬇️ 下载合并明细 CSV（带 BOM，Excel 打开不乱码）",
+                all_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="jixiao_merged.csv", mime="text/csv",
+                use_container_width=True)
+        st.dataframe(all_df.head(200), use_container_width=True, height=420)
 
 
 if __name__ == "__main__":
