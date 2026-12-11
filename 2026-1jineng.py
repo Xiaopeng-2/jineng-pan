@@ -1,43 +1,44 @@
+# -*- coding: utf-8 -*-
+"""
+技能覆盖分析大屏 - 优化版 (jineng_latest.py)
+=================================================
+相对 jineng0602.py 的主要优化：
+1. 【曲线对比修复】新增「趋势对比」视图：
+   - 员工总分对比 / 任务整体趋势 / 个人成长曲线 三张折线图
+   - 时间点严格按 年_月 / 年_Qn 时间顺序排序（不再按字符串乱序）
+   - 某时间点没有该员工时断开连线（不再强行连到 0 造成乱线）
+   - X 轴标签旋转 + TopN 过滤，解决标签拥挤重叠
+2. 【部门新增人员乱码修复】
+   - 所有文本统一做 Unicode NFKC 规范化 + 去除不可见控制字符
+   - 侧边栏提供「新增员工 / 新增技能项」功能，程序内写入（openpyxl UTF-8），
+     避免手工改 Excel 造成的编码/格式错乱
+   - 自动修复「时间点」列与工作表名不一致的历史数据
+3. 【数据健壮性】总和列自动重算、空值兜底、缺列自动补 0
+4. 【依赖精简】移除 streamlit-echarts / autorefresh / psutil，仅保留 plotly
+"""
+
 import os
-import time
+import re
+import unicodedata
 from datetime import datetime
-from typing import List, Tuple
-import io
-import base64
+from typing import Dict, List, Tuple
 
-# 先设置pandas配置，避免版本兼容问题
 import pandas as pd
-
-pd.set_option('io.excel.xlsx.reader', 'openpyxl')  # 强制指定xlsx读取引擎
-pd.set_option('io.excel.xls.reader', 'xlrd')  # 兼容xls格式
-import streamlit as st
-from streamlit_autorefresh import st_autorefresh
-from streamlit_echarts import st_echarts
 import plotly.graph_objects as go
+import streamlit as st
 
-# -------------------- 页面配置 --------------------
-st.set_page_config(
-    page_title="技能覆盖分析大屏",
-    layout="wide",
-    page_icon="📊"
-)
+# ==================== 页面基础配置 ====================
+st.set_page_config(page_title="技能覆盖分析大屏", layout="wide", initial_sidebar_state="expanded")
 
-# -------------------- 优化后的页面样式 --------------------
 PAGE_CSS = """
 <style>
-/* 全局主体背景 + 文字颜色 */
 body, [data-testid="stAppViewContainer"]{
     background-color: #e6f7ff !important;
     color: #003366 !important;
 }
-
-/* 侧边栏背景 + 文字 */
 [data-testid="stSidebar"]{
     background-color: #d1e7f5 !important;
-    color: #003366 !important;
 }
-
-/* 按钮样式 */
 div.stButton>button{
     background-color: #4cc9f0 !important;
     color: #000000 !important;
@@ -51,8 +52,6 @@ div.stButton>button:hover{
     background-color:#4895ef !important;
     color:#ffffff !important;
 }
-
-/* 自定义指标卡片 */
 .metric-card{
     background-color: #ffffff !important;
     padding:20px;
@@ -60,836 +59,514 @@ div.stButton>button:hover{
     text-align:center;
     box-shadow:0 0 15px rgba(0,0,0,0.08);
 }
-.metric-value{
-    font-size:36px;
-    font-weight:800;
-    color: #0066cc !important;
-}
-.metric-label{
-    font-size:14px;
-    color: #336699 !important;
-}
-
-/* 分割线 */
-hr{
-    border:none;
-    border-top:1px solid #bbd9f7;
-    margin:16px 0;
-}
-
-/* 热力图滚动容器 */
-.heatmap-container {
-    max-height: 700px;
-    overflow-y: auto;
-    overflow-x: auto;
-    border-radius: 8px;
-    background-color: #ffffff;
-}
-
-/* 滚动条美化 */
-.heatmap-container::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
-}
-.heatmap-container::-webkit-scrollbar-thumb {
-    background-color: #99c2ff;
-    border-radius: 4px;
-}
-.heatmap-container::-webkit-scrollbar-track {
-    background-color: #e6f7ff;
-}
+.metric-value{ font-size:36px; font-weight:800; color:#0066cc !important; }
+.metric-label{ font-size:14px; color:#336699 !important; }
+hr{ border:none; border-top:1px solid #bbd9f7; margin:16px 0; }
 </style>
 """
 st.markdown(PAGE_CSS, unsafe_allow_html=True)
 
-# -------------------- GUIbit数据读取函数 --------------------
-def load_data_from_gui():
-    """从GUIbit目录读取jixiao.xlsx文件"""
-    try:
-        # 定义GUIbit目录路径 - 根据你的项目结构调整
-        # 尝试多种可能的路径
-        possible_paths = [
-            "./guibit/jixiao.xlsx",  # 当前目录下的guibit文件夹
-            "./jixiao.xlsx",  # 当前目录下
-            "../guibit/jixiao.xlsx",  # 上级目录下的guibit文件夹
-            "jixiao.xlsx",  # 当前目录下
-        ]
-        
-        file_path = None
-        for path in possible_paths:
-            if os.path.exists(path):
-                file_path = path
-                break
-        
-        if not file_path:
-            st.sidebar.error("❌ 未找到jixiao.xlsx文件")
-            st.sidebar.info("请确保jixiao.xlsx文件在以下任一位置：")
-            for path in possible_paths:
-                st.sidebar.info(f"  • {path}")
-            return [], {}, "文件不存在"
-        
-        st.sidebar.info(f"🔄 正在从 {file_path} 读取数据...")
-        
-        # 读取Excel文件
-        xpd = pd.ExcelFile(file_path, engine='openpyxl')
-        sheet_frames = {}
-        
-        for sheet_name in xpd.sheet_names:
-            try:
-                df = pd.read_excel(xpd, sheet_name=sheet_name, engine='openpyxl')
-                if df.empty:
-                    continue
-                    
-                # 检查必要列
-                required_cols = {"明细", "员工", "值"}
-                if not required_cols.issubset(set(df.columns)):
-                    st.sidebar.warning(f"⚠️ 表 {sheet_name} 缺少必要列，已跳过。")
-                    continue
+DEFAULT_FILE_NAME = "jixiao.xlsx"
+REQUIRED_COLS = ["明细", "员工", "自评值", "互评值", "分组", "时间点",
+                 "自评值_数量总和", "互评值_数量总和"]
 
-                # 处理数据
-                if "数量总和" not in df.columns:
-                    # 如果没有数量总和列，计算并添加
-                    sum_df = (
-                        df.groupby("明细", as_index=False)["值"].sum()
-                        .rename(columns={"值": "数量总和"})
-                    )
-                    df = df.merge(sum_df, on="明细", how="left")
-                
-                sheet_frames[sheet_name] = df
-                
-                st.sidebar.success(f"✅ 已加载工作表: {sheet_name} ({len(df)}行数据)")
-                
-            except Exception as e:
-                st.sidebar.error(f"⚠️ 读取 {sheet_name} 时出错: {e}")
-        
-        if not sheet_frames:
-            st.sidebar.error("❌ 未找到有效的工作表数据")
-            return [], {}, "无有效数据"
-        
-        sheets = list(sheet_frames.keys())
-        return sheets, sheet_frames, f"GUIbit数据 ({len(sheets)}个表)"
-        
-    except Exception as e:
-        st.sidebar.error(f"❌ 读取GUIbit文件失败：{e}")
-        return [], {}, "读取失败"
-
-# -------------------- 初始化Session State --------------------
-if 'sheet_frames' not in st.session_state:
-    st.session_state.sheet_frames = {}
-if 'sheets' not in st.session_state:
-    st.session_state.sheets = []
-if 'file_name' not in st.session_state:
-    st.session_state.file_name = "未加载数据"
-if 'data_loaded' not in st.session_state:
-    st.session_state.data_loaded = False
-
-# -------------------- 自动加载数据 --------------------
-# 页面加载时自动从GUIbit读取数据
-if not st.session_state.data_loaded:
-    with st.spinner("正在从GUIbit加载数据..."):
-        sheets, sheet_frames, source_name = load_data_from_gui()
-        
-        if sheets:
-            # 保存到session state
-            st.session_state.sheets = sheets
-            st.session_state.sheet_frames = sheet_frames
-            st.session_state.file_name = source_name
-            st.session_state.data_loaded = True
-            
-            # 修复数量总和
-            def repair_quantity_sums(dataframes):
-                """修复所有数据框的数量总和列"""
-                repaired_frames = {}
-                for sheet_name, df in dataframes.items():
-                    if "明细" in df.columns and "值" in df.columns:
-                        sum_df = (
-                            df.groupby("明细", as_index=False)["值"].sum()
-                            .rename(columns={"值": "数量总和"})
-                        )
-                        df = df.drop(columns=["数量总和"], errors="ignore")
-                        df = df.merge(sum_df, on="明细", how="left")
-                        repaired_frames[sheet_name] = df
-                    else:
-                        repaired_frames[sheet_name] = df
-                return repaired_frames
-            
-            st.session_state.sheet_frames = repair_quantity_sums(st.session_state.sheet_frames)
-            st.success(f"✅ 已自动从GUIbit加载数据 ({len(sheets)}个时间点)")
-        else:
-            # 如果没有找到数据，使用示例数据
-            st.session_state.sheet_frames = {
-                "示例_2025_01": pd.DataFrame({
-                    "明细": ["任务A", "任务B", "任务C", "任务D"],
-                    "数量总和": [3, 2, 5, 4],
-                    "员工": ["张三", "李四", "王五", "赵六"],
-                    "值": [1, 1, 1, 1],
-                    "分组": ["A8", "B7", "VN", "A8"]
-                }),
-                "示例_2025_02": pd.DataFrame({
-                    "明细": ["任务A", "任务B", "任务C", "任务E"],
-                    "数量总和": [4, 3, 2, 5],
-                    "员工": ["张三", "王五", "赵六", "钱七"],
-                    "值": [1, 1, 1, 1],
-                    "分组": ["A8", "VN", "A8", "B7"]
-                })
-            }
-            st.session_state.sheets = ["示例_2025_01", "示例_2025_02"]
-            st.session_state.data_loaded = True
-            st.warning("⚠️ 未找到GUIbit数据，已加载示例数据")
-
-# -------------------- 生成下载链接 --------------------
-def get_excel_download_link(dataframes, filename="技能覆盖数据.xlsx"):
-    """生成Excel文件下载链接"""
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        for sheet_name, df in dataframes.items():
-            df.to_excel(writer, sheet_name=sheet_name, index=False)
-    
-    output.seek(0)
-    b64 = base64.b64encode(output.read()).decode()
-    href = f'<a href="data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,{b64}" download="{filename}" class="download-link">📥 下载Excel文件</a>'
-    return href
-
-# -------------------- 侧边栏：数据管理 --------------------
-st.sidebar.markdown("<div class='sidebar-title'>📤 数据管理</div>", unsafe_allow_html=True)
-
-# 显示当前数据状态
-st.sidebar.markdown(f"**📄 数据来源:** {st.session_state.file_name}")
-st.sidebar.markdown(f"**📊 时间点数量:** {len(st.session_state.sheets)}")
-
-# 刷新数据按钮
-if st.sidebar.button("🔄 刷新数据", use_container_width=True):
-    # 清除session state，重新加载数据
-    for key in ['sheet_frames', 'sheets', 'file_name', 'data_loaded']:
-        if key in st.session_state:
-            del st.session_state[key]
-    st.rerun()
-
-# 手动上传数据作为备用方案
-st.sidebar.markdown("---")
-st.sidebar.markdown("<div class='sidebar-title'>📁 备用数据源</div>", unsafe_allow_html=True)
-
-uploaded_file = st.sidebar.file_uploader(
-    "上传Excel文件（备用）",
-    type=['xlsx', 'xls'],
-    help="如果GUIbit文件不可用，可上传Excel文件"
-)
-
-if uploaded_file is not None:
-    try:
-        # 根据文件类型选择引擎
-        if uploaded_file.name.endswith('.xlsx'):
-            engine = "openpyxl"
-        elif uploaded_file.name.endswith('.xls'):
-            engine = "xlrd"
-        else:
-            st.sidebar.error("⚠️ 请上传Excel文件（.xlsx或.xls格式）")
-        
-        # 读取文件
-        xpd = pd.ExcelFile(uploaded_file, engine=engine)
-        sheet_frames = {}
-        
-        for sheet_name in xpd.sheet_names:
-            try:
-                df = pd.read_excel(xpd, sheet_name=sheet_name, engine=engine)
-                if df.empty:
-                    continue
-                    
-                # 检查必要列
-                required_cols = {"明细", "员工", "值"}
-                if not required_cols.issubset(set(df.columns)):
-                    st.sidebar.warning(f"⚠️ 表 {sheet_name} 缺少必要列，已跳过。")
-                    continue
-
-                # 处理数据
-                if "数量总和" not in df.columns:
-                    # 如果没有数量总和列，计算并添加
-                    sum_df = (
-                        df.groupby("明细", as_index=False)["值"].sum()
-                        .rename(columns={"值": "数量总和"})
-                    )
-                    df = df.merge(sum_df, on="明细", how="left")
-                
-                sheet_frames[sheet_name] = df
-                
-            except Exception as e:
-                st.sidebar.error(f"⚠️ 读取 {sheet_name} 时出错: {e}")
-        
-        if sheet_frames:
-            # 保存到session state
-            st.session_state.sheets = list(sheet_frames.keys())
-            st.session_state.sheet_frames = sheet_frames
-            st.session_state.file_name = f"上传文件_{uploaded_file.name}"
-            st.sidebar.success(f"✅ 已从上传文件加载数据 ({len(sheet_frames)}个时间点)")
-            st.rerun()
-        
-    except Exception as e:
-        st.sidebar.error(f"⚠️ 读取文件失败：{e}")
-
-# 下载按钮
-if st.session_state.sheet_frames:
-    st.sidebar.markdown("---")
-    st.sidebar.markdown(get_excel_download_link(
-        st.session_state.sheet_frames, 
-        f"技能覆盖数据_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-    ), unsafe_allow_html=True)
-
-# -------------------- 智能化新增月份/季度 --------------------
-st.sidebar.markdown("---")
-st.sidebar.markdown("<div class='sidebar-title'>📅 新增数据时间点</div>", unsafe_allow_html=True)
-current_year = datetime.now().year
-year = st.sidebar.selectbox("选择年份", list(range(current_year - 2, current_year + 2)), index=2)
-mode = st.sidebar.radio("时间类型", ["月份", "季度"], horizontal=True)
-
-if mode == "月份":
-    month = st.sidebar.selectbox("选择月份", list(range(1, 13)))
-    new_sheet_name = f"{year}_{month:02d}"
-else:
-    quarter = st.sidebar.selectbox("选择季度", ["Q1", "Q2", "Q3", "Q4"])
-    new_sheet_name = f"{year}_{quarter}"
-
-if st.sidebar.button("📝 创建新的时间点"):
-    if new_sheet_name in st.session_state.sheets:
-        st.sidebar.error(f"⚠️ 时间点 {new_sheet_name} 已存在！")
-    else:
-        try:
-            # 获取上一个时间点的数据作为模板
-            prev_sheets = sorted([s for s in st.session_state.sheets if "_" in s and s < new_sheet_name])
-            if prev_sheets:
-                prev_name = prev_sheets[-1]
-                base_df = st.session_state.sheet_frames.get(prev_name, pd.DataFrame()).copy()
-                st.sidebar.info(f"📋 已从最近时间点 {prev_name} 自动继承数据")
-            else:
-                # 创建空白模板
-                base_df = pd.DataFrame(columns=["明细", "数量总和", "员工", "值", "分组"])
-                st.sidebar.info("📋 未找到上期数据，创建空白模板")
-            
-            # 添加到session state
-            st.session_state.sheet_frames[new_sheet_name] = base_df
-            st.session_state.sheets.append(new_sheet_name)
-            st.session_state.sheets.sort()
-            
-            st.sidebar.success(f"✅ 已创建新时间点: {new_sheet_name}")
-            st.rerun()
-            
-        except Exception as e:
-            st.sidebar.error(f"❌ 创建失败：{e}")
-
-# -------------------- 删除工作表功能 --------------------
-st.sidebar.markdown("---")
-st.sidebar.markdown("<div class='sidebar-title'>🗑️ 删除时间点</div>", unsafe_allow_html=True)
-if st.session_state.sheets:
-    sheet_to_delete = st.sidebar.selectbox("选择要删除的时间点", st.session_state.sheets, key="delete_sheet_select")
-
-    if len(st.session_state.sheets) == 1:
-        st.sidebar.warning("⚠️ 至少保留一个工作表，无法删除")
-    else:
-        if "delete_confirm" not in st.session_state:
-            st.session_state.delete_confirm = False
-
-        if not st.session_state.delete_confirm:
-            if st.sidebar.button("🗑️ 删除选中时间点", key="delete_btn", help="删除后不可恢复"):
-                st.session_state.delete_confirm = True
-        else:
-            st.sidebar.warning(f"⚠️ 确认删除【{sheet_to_delete}】？此操作不可恢复！")
-            col1, col2 = st.sidebar.columns(2)
-            with col1:
-                if st.button("✅ 确认删除", key="confirm_delete"):
-                    # 从session state中删除
-                    del st.session_state.sheet_frames[sheet_to_delete]
-                    st.session_state.sheets.remove(sheet_to_delete)
-                    st.session_state.delete_confirm = False
-                    st.sidebar.success(f"✅ 已删除工作表: {sheet_to_delete}")
-                    st.rerun()
-            with col2:
-                if st.button("❌ 取消", key="cancel_delete"):
-                    st.session_state.delete_confirm = False
-
-# -------------------- 数据修复工具 --------------------
-st.sidebar.markdown("---")
-st.sidebar.markdown("<div class='sidebar-title'>🔧 数据修复工具</div>", unsafe_allow_html=True)
-
-if st.sidebar.button("🧮 一键更新所有数量总和"):
-    try:
-        def repair_quantity_sums(dataframes):
-            """修复所有数据框的数量总和列"""
-            repaired_frames = {}
-            for sheet_name, df in dataframes.items():
-                if "明细" in df.columns and "值" in df.columns:
-                    sum_df = (
-                        df.groupby("明细", as_index=False)["值"].sum()
-                        .rename(columns={"值": "数量总和"})
-                    )
-                    df = df.drop(columns=["数量总和"], errors="ignore")
-                    df = df.merge(sum_df, on="明细", how="left")
-                    repaired_frames[sheet_name] = df
-                else:
-                    repaired_frames[sheet_name] = df
-            return repaired_frames
-        
-        st.session_state.sheet_frames = repair_quantity_sums(st.session_state.sheet_frames)
-        st.sidebar.success("✅ 所有工作表的数量总和已重新计算并更新！")
-        st.rerun()
-    except Exception as e:
-        st.sidebar.error(f"❌ 更新失败：{e}")
-
-# -------------------- 时间点选择优化 --------------------
-st.sidebar.markdown("---")
-st.sidebar.markdown("<div class='sidebar-title'>🔍 数据筛选</div>", unsafe_allow_html=True)
-years_available = sorted(list({s.split("_")[0] for s in st.session_state.sheets if "_" in s}))
-year_choice = st.sidebar.selectbox("筛选年份", ["全部年份"] + years_available)
-
-if year_choice == "全部年份":
-    time_candidates = sorted(st.session_state.sheets)
-else:
-    time_candidates = sorted([s for s in st.session_state.sheets if s.startswith(year_choice)])
-
-if not time_candidates:
-    st.warning("⚠️ 暂无符合条件的数据，请先加载数据或创建时间点。")
-    time_choice = []
-else:
-    default_choice = time_candidates[:2] if len(time_candidates) >= 2 else time_candidates[:1]
-    time_choice = st.sidebar.multiselect("选择时间点（支持跨年份对比）",
-                                         time_candidates,
-                                         default=default_choice)
-
-# -------------------- 分组选择 --------------------
-all_groups = []
-if st.session_state.sheet_frames:
-    for df in st.session_state.sheet_frames.values():
-        if "分组" in df.columns:
-            all_groups.extend(df["分组"].dropna().unique().tolist())
-all_groups = list(set(all_groups))
-
-selected_groups = st.sidebar.multiselect("选择分组", all_groups, default=all_groups)
-
-# -------------------- 视图选择 --------------------
-st.sidebar.markdown("---")
-st.sidebar.markdown("<div class='sidebar-title'>👁️ 视图选择</div>", unsafe_allow_html=True)
-sections_names = [
-    "人员完成任务数量排名",
-    "任务对比（堆叠柱状图）",
-    "任务-人员热力图"
+# 折线图配色池（区分度高，按时间点顺序循环取色，颜色稳定不随机）
+LINE_COLORS = [
+    "#e63946", "#2a9d8f", "#4361ee", "#f4a261", "#9b5de5",
+    "#00b4d8", "#ef476f", "#06d6a0", "#8d6a9f", "#ff7b00",
+    "#3a86ff", "#8338ec", "#fb5607", "#06ffa5", "#b56576",
 ]
-view = st.sidebar.radio("切换视图", ["编辑数据", "大屏轮播", "单页模式", "显示所有视图", "能力分析"])
 
-# -------------------- 数据合并 --------------------
-def get_merged_df(keys: List[str], groups: List[str]) -> pd.DataFrame:
-    """合并选中的时间点数据"""
+
+# ==================== 文本清洗（防乱码核心） ====================
+def clean_text(value) -> str:
+    """统一清洗文本：Unicode NFKC 规范化 + 去首尾空白 + 去不可见控制字符。
+
+    手工在 Excel/WPS/手机端录入中文名时常带入全角字符、零宽空格、
+    BOM 等不可见字符，导致同一个人被识别成两个、图表标签乱码。
+    """
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return ""
+    s = str(value)
+    s = unicodedata.normalize("NFKC", s)
+    s = "".join(ch for ch in s if ch.isprintable() or ch in "\t ")
+    return s.strip()
+
+
+# ==================== 时间点排序 ====================
+def sheet_sort_key(name: str):
+    """把 2025_09 / 2026_Q1 之类的工作表名解析为可比较的时间元组。"""
+    m = re.match(r"^\s*(\d{4})_(\d{1,2})\s*$", name)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), 0)
+    m = re.match(r"^\s*(\d{4})_[Qq]([1-4])\s*$", name)
+    if m:
+        return (int(m.group(1)), int(m.group(2)) * 3, 1)
+    return (9999, 99, name)
+
+
+# ==================== Excel 读写工具 ====================
+def get_excel_writer(file_path: str) -> pd.ExcelWriter:
+    return pd.ExcelWriter(file_path, engine="openpyxl")
+
+
+def normalize_sheet_df(df0: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
+    """把任意一张工作表规范化为标准长表，全部文本走 clean_text 防乱码。"""
+    df0 = df0.copy()
+    df0.columns = [clean_text(c) for c in df0.columns]
+
+    # 兼容旧的「分组表头」宽表格式
+    if not df0.empty and clean_text(df0.iloc[0, 0]) == "分组":
+        groups = [clean_text(g) for g in df0.iloc[0, 1:].tolist()]
+        df0 = df0.drop(0).reset_index(drop=True)
+        emp_cols = [c for c in df0.columns
+                    if c not in ["明细", "自评值_数量总和", "互评值_数量总和", "编号"]]
+        group_map = {emp: groups[i] if i < len(groups) and groups[i] else "默认分组"
+                     for i, emp in enumerate(emp_cols)}
+        df0 = df0.melt(id_vars=["明细"], value_vars=emp_cols,
+                       var_name="员工", value_name="自评值")
+        df0["分组"] = df0["员工"].map(group_map)
+        df0["互评值"] = 0
+
+    # 补缺失列
+    for col in ["明细", "员工", "分组"]:
+        if col not in df0.columns:
+            df0[col] = ""
+    for col in ["自评值", "互评值"]:
+        if col not in df0.columns:
+            df0[col] = 0
+
+    # 文本清洗
+    for col in ["明细", "员工", "分组"]:
+        df0[col] = df0[col].map(clean_text)
+    df0["分组"] = df0["分组"].replace("", "默认分组")
+
+    # 数值列
+    for col in ["自评值", "互评值"]:
+        df0[col] = pd.to_numeric(df0[col], errors="coerce").fillna(0)
+
+    # 时间点列强制与工作表名一致（修复 2026_03 表内写成 2025_03 这类历史错误）
+    df0["时间点"] = sheet_name
+
+    # 剔除无效行
+    df0 = df0[(df0["明细"] != "") & (df0["员工"] != "") & (df0["明细"] != "分数总和")]
+    return df0.reset_index(drop=True)
+
+
+def calc_score_sum(df: pd.DataFrame, score_col: str) -> pd.DataFrame:
+    sum_col = f"{score_col}_数量总和"
+    if sum_col in df.columns:
+        df = df.drop(columns=[sum_col])
+    sum_df = (df.groupby("明细", as_index=False)[score_col].sum()
+                .rename(columns={score_col: sum_col}))
+    return df.merge(sum_df, on="明细", how="left")
+
+
+def calc_all_sum(df: pd.DataFrame) -> pd.DataFrame:
+    df = calc_score_sum(df, "自评值")
+    df = calc_score_sum(df, "互评值")
+    return df
+
+
+def finalize_for_save(df: pd.DataFrame) -> pd.DataFrame:
+    """保存前整理列顺序并重算总和列。"""
+    df = calc_all_sum(df)
+    cols = [c for c in REQUIRED_COLS if c in df.columns]
+    extra = [c for c in df.columns if c not in cols]
+    return df[cols + extra]
+
+
+def save_all_sheets(file_path: str, frames: Dict[str, pd.DataFrame]):
+    with get_excel_writer(file_path) as writer:
+        for sn in sorted(frames.keys(), key=sheet_sort_key):
+            finalize_for_save(frames[sn]).to_excel(writer, sheet_name=sn, index=False)
+    st.cache_data.clear()
+
+
+# ==================== 数据加载 ====================
+@st.cache_data(ttl=300, show_spinner="正在加载数据...")
+def load_sheets(file_path: str) -> Tuple[List[str], Dict[str, pd.DataFrame]]:
+    if not file_path or not os.path.exists(file_path):
+        return [], {}
+    try:
+        xpd = pd.ExcelFile(file_path)
+        frames: Dict[str, pd.DataFrame] = {}
+        for s in xpd.sheet_names:
+            try:
+                df0 = pd.read_excel(xpd, sheet_name=s)
+                if df0.empty:
+                    continue
+                df0 = df0.dropna(how="all")
+                frames[s] = normalize_sheet_df(df0, s)
+            except Exception as e:
+                st.sidebar.warning(f"表 {s} 读取失败已跳过: {e}")
+        return sorted(frames.keys(), key=sheet_sort_key), frames
+    except Exception as e:
+        st.sidebar.error(f"文件读取失败: {e}")
+        return [], {}
+
+
+def get_merged_df(frames: Dict[str, pd.DataFrame], keys: List[str],
+                  groups: List[str]) -> pd.DataFrame:
     dfs = []
     for k in keys:
-        df0 = st.session_state.sheet_frames.get(k)
-        if df0 is not None:
-            if groups and "分组" in df0.columns:
-                df0 = df0[df0["分组"].isin(groups)]
-            dfs.append(df0)
+        df0 = frames.get(k)
+        if df0 is None:
+            continue
+        if groups:
+            df0 = df0[df0["分组"].isin(groups)]
+        dfs.append(df0)
     if not dfs:
-        st.warning("⚠️ 当前选择没有数据，请检查时间点或分组选择。")
         return pd.DataFrame()
-    
-    merged_df = pd.concat(dfs, axis=0, ignore_index=True)
-    return merged_df
+    return pd.concat(dfs, axis=0, ignore_index=True)
 
-df = get_merged_df(time_choice, selected_groups)
 
-# -------------------- 图表函数（使用固定参数） --------------------
-def chart_total(df0):
-    df0 = df0[df0["明细"] != "分数总和"]
-    emp_stats = df0.groupby("员工")["值"].sum().sort_values(ascending=False).reset_index()
-    fig = go.Figure(go.Bar(
-        x=emp_stats["员工"],
-        y=emp_stats["值"],
-        text=emp_stats["值"],
-        textposition="outside",
-        hovertemplate="员工: %{x}<br>完成总值: %{y}<extra></extra>",
-        marker_color='#3498db'
-    ))
+# ==================== 图表公共样式 ====================
+def base_layout(fig: go.Figure, height: int = 520) -> go.Figure:
     fig.update_layout(
         template="plotly_white",
-        xaxis_title="员工",
-        yaxis_title="完成总值",
-        font=dict(size=12),
-        height=600,
-        plot_bgcolor='white',
-        paper_bgcolor='white'
+        height=height,
+        font=dict(color="#003366"),
+        legend=dict(orientation="h", y=-0.25),
+        margin=dict(l=40, r=20, t=50, b=80),
+        hovermode="x unified",
     )
     return fig
 
-def chart_stack(df0):
-    df0 = df0[df0["明细"] != "分数总和"]
-    df_pivot = df0.pivot_table(index="明细", columns="员工", values="值", aggfunc="sum", fill_value=0)
-    
-    # 限制显示的数据量
-    if len(df_pivot) > 50:
-        df_pivot = df_pivot.head(50)
-        st.info(f"⚠️ 任务数量较多，已限制显示前50个任务（总计 {len(df0['明细'].unique())} 个任务）")
-    
-    fig = go.Figure()
-    
-    # 使用更现代的颜色
-    colors = ['#3498db', '#2ecc71', '#e74c3c', '#f39c12', '#9b59b6', '#1abc9c', '#34495e']
-    
-    for idx, emp in enumerate(df_pivot.columns):
-        fig.add_trace(go.Bar(
-            x=df_pivot.index, 
-            y=df_pivot[emp], 
-            name=emp,
-            marker_color=colors[idx % len(colors)]
-        ))
-    
-    fig.update_layout(
-        barmode="stack", 
-        template="plotly_white",
-        xaxis_title="任务", 
-        yaxis_title="完成值",
-        font=dict(size=12),
-        height=600,
-        plot_bgcolor='white',
-        paper_bgcolor='white'
-    )
-    return fig
 
-def chart_heat(df0):
-    df0 = df0[df0["明细"] != "分数总和"]
-    tasks = df0["明细"].unique().tolist()
-    emps = df0["员工"].unique().tolist()
-    
-    # 限制显示的数据量
-    if len(tasks) > 30:
-        tasks = tasks[:30]
-        st.info(f"⚠️ 任务数量较多，已限制显示前30个任务（总计 {len(df0['明细'].unique())} 个任务）")
-    
-    if len(emps) > 20:
-        emps = emps[:20]
-        st.info(f"⚠️ 员工数量较多，已限制显示前20名员工（总计 {len(df0['员工'].unique())} 名员工）")
-    
-    data = []
-    for i, t in enumerate(tasks):
-        for j, e in enumerate(emps):
-            v = int(df0[(df0["明细"] == t) & (df0["员工"] == e)]["值"].sum())
-            data.append([j, i, v])
-    
-    return {
-        "backgroundColor": "white",
-        "tooltip": {"position": "top"},
-        "grid": {"left": "10%", "right": "5%", "bottom": "15%", "top": "10%"},
-        "xAxis": {
-            "type": "category", 
-            "data": emps, 
-            "axisLabel": {"color": "#2c3e50", "rotate": 45, "fontSize": 10},
-            "axisLine": {"lineStyle": {"color": "#bdc3c7"}}
-        },
-        "yAxis": {
-            "type": "category", 
-            "data": tasks, 
-            "axisLabel": {"color": "#2c3e50", "fontSize": 10},
-            "axisLine": {"lineStyle": {"color": "#bdc3c7"}}
-        },
-        "visualMap": {
-            "min": 0, 
-            "max": max([d[2] for d in data]) if data else 1, 
-            "show": True,
-            "inRange": {"color": ["#ecf0f1", "#3498db", "#2980b9"]}, 
-            "textStyle": {"color": "#2c3e50", "fontSize": 10}
-        },
-        "series": [{
-            "type": "heatmap", 
-            "data": data, 
-            "emphasis": {"itemStyle": {"shadowBlur": 10}},
-            "itemStyle": {"borderColor": "#fff", "borderWidth": 1}
-        }]
-    }
+# ==================== 页面主体 ====================
+def main():
+    # ---------- 侧边栏：文件配置 ----------
+    st.sidebar.markdown("## 📁 数据文件配置")
+    uploaded_file = st.sidebar.file_uploader("上传 jixiao.xlsx 文件", type="xlsx", key="file_upload")
 
-# -------------------- 优化后的指标卡片显示函数 --------------------
-def show_cards(df0):
-    df0 = df0[df0["明细"] != "分数总和"]
-    if df0.empty:
+    if uploaded_file is not None:
+        SAVE_FILE = os.path.join(os.getcwd(), DEFAULT_FILE_NAME)
+        with open(SAVE_FILE, "wb") as f:
+            f.write(uploaded_file.getbuffer())
+        st.sidebar.success(f"✅ 已上传并保存: {uploaded_file.name}")
+    else:
+        possible_paths = [
+            os.path.join(os.getcwd(), DEFAULT_FILE_NAME),
+            os.path.join("/tmp", DEFAULT_FILE_NAME),
+            os.path.join("/mount/src", DEFAULT_FILE_NAME),
+        ]
+        SAVE_FILE = next((p for p in possible_paths if os.path.exists(p)), None)
+        if SAVE_FILE is None:
+            SAVE_FILE = os.path.join(os.getcwd(), DEFAULT_FILE_NAME)
+            st.sidebar.warning("⚠️ 未找到默认文件，请上传 Excel 文件")
+
+    sheets, sheet_frames = load_sheets(SAVE_FILE)
+
+    # ---------- 自动修复：总和列 ----------
+    if sheet_frames:
+        repaired = {sn: calc_all_sum(df0) for sn, df0 in sheet_frames.items()}
+        need_fix = any(not df0.equals(repaired[sn]) for sn, df0 in sheet_frames.items())
+        if need_fix:
+            try:
+                save_all_sheets(SAVE_FILE, {sn: repaired[sn] for sn in sheet_frames})
+                sheet_frames = repaired
+                st.sidebar.info("🔧 已自动重算所有表的数量总和")
+            except Exception as e:
+                st.sidebar.warning(f"自动修复写回失败（只读模式继续）: {e}")
+
+    # ---------- 侧边栏：新增时间点 ----------
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### ➕ 新增数据时间点")
+    current_year = datetime.now().year
+    year = st.sidebar.selectbox("选择年份", list(range(current_year - 2, current_year + 3)),
+                                index=2)
+    mode = st.sidebar.radio("时间类型", ["月份", "季度"], horizontal=True)
+    if mode == "月份":
+        month = st.sidebar.selectbox("选择月份", list(range(1, 13)))
+        new_sheet_name = f"{year}_{month:02d}"
+    else:
+        quarter = st.sidebar.selectbox("选择季度", ["Q1", "Q2", "Q3", "Q4"])
+        new_sheet_name = f"{year}_{quarter}"
+
+    if st.sidebar.button("创建新的时间点", use_container_width=True):
+        if new_sheet_name in sheets:
+            st.sidebar.error(f"❌ 时间点 {new_sheet_name} 已存在！")
+        else:
+            try:
+                prev = [s for s in sheets if sheet_sort_key(s) < sheet_sort_key(new_sheet_name)]
+                if prev:
+                    base_df = sheet_frames[prev[-1]].copy()
+                    base_df["时间点"] = new_sheet_name
+                    st.sidebar.info(f"📋 继承上期数据: {prev[-1]}")
+                else:
+                    base_df = pd.DataFrame(columns=["明细", "员工", "自评值", "互评值", "分组"])
+                    st.sidebar.info("📝 无上期数据，创建空白模板")
+                sheet_frames[new_sheet_name] = normalize_sheet_df(base_df, new_sheet_name)
+                save_all_sheets(SAVE_FILE, sheet_frames)
+                sheets, sheet_frames = load_sheets(SAVE_FILE)
+                st.sidebar.success(f"✅ 创建成功: {new_sheet_name}")
+            except Exception as e:
+                st.sidebar.error(f"❌ 创建失败: {e}")
+
+    # ---------- 侧边栏：人员 / 技能管理（防乱码核心入口） ----------
+    if sheets:
+        st.sidebar.markdown("---")
+        st.sidebar.markdown("### 👥 人员 / 技能管理")
+        target_sheet = st.sidebar.selectbox("目标工作表", sheets, index=len(sheets) - 1)
+        tdf = sheet_frames[target_sheet]
+
+        with st.sidebar.expander("➕ 新增员工（自动补齐全部技能行）", expanded=False):
+            new_emp = st.text_input("员工姓名（支持中文/越南文）", key="new_emp")
+            exist_groups = sorted(tdf["分组"].unique().tolist())
+            grp_choice = st.selectbox("所属分组", exist_groups + ["＋新建分组"], key="new_emp_grp")
+            new_grp = st.text_input("新分组名称", key="new_grp") if grp_choice == "＋新建分组" else grp_choice
+            if st.button("确认新增员工", use_container_width=True):
+                emp = clean_text(new_emp)
+                grp = clean_text(new_grp) or "默认分组"
+                if not emp:
+                    st.error("❌ 姓名不能为空")
+                elif emp in tdf["员工"].unique():
+                    st.error(f"❌ 员工 {emp} 已存在于 {target_sheet}")
+                else:
+                    tasks = tdf["明细"].drop_duplicates().tolist()
+                    add = pd.DataFrame({"明细": tasks, "员工": emp,
+                                        "自评值": 0, "互评值": 0, "分组": grp})
+                    sheet_frames[target_sheet] = normalize_sheet_df(
+                        pd.concat([tdf, add], ignore_index=True), target_sheet)
+                    save_all_sheets(SAVE_FILE, sheet_frames)
+                    st.success(f"✅ 已在 {target_sheet} 新增 {emp}（{grp}），共 {len(tasks)} 行")
+                    st.rerun()
+
+        with st.sidebar.expander("➕ 新增技能项（自动补齐全部员工行）", expanded=False):
+            new_task = st.text_input("技能项名称", key="new_task")
+            if st.button("确认新增技能项", use_container_width=True):
+                task = clean_text(new_task)
+                if not task:
+                    st.error("❌ 技能项不能为空")
+                elif task in tdf["明细"].unique():
+                    st.error(f"❌ 技能项已存在于 {target_sheet}")
+                else:
+                    emps = tdf[["员工", "分组"]].drop_duplicates()
+                    add = emps.assign(明细=task, 自评值=0, 互评值=0)
+                    sheet_frames[target_sheet] = normalize_sheet_df(
+                        pd.concat([tdf, add], ignore_index=True), target_sheet)
+                    save_all_sheets(SAVE_FILE, sheet_frames)
+                    st.success(f"✅ 已在 {target_sheet} 新增技能项「{task}」")
+                    st.rerun()
+
+        with st.sidebar.expander("🗑 删除时间工作表（不可恢复）", expanded=False):
+            del_sheet = st.selectbox("选择要删除的工作表", sheets, key="del_sheet")
+            confirm = st.checkbox(f"我确认删除 {del_sheet}", key="del_confirm")
+            if st.button("确认删除", use_container_width=True, disabled=not confirm):
+                sheet_frames.pop(del_sheet, None)
+                if sheet_frames:
+                    save_all_sheets(SAVE_FILE, sheet_frames)
+                    st.success(f"✅ 已删除 {del_sheet}")
+                    st.rerun()
+                else:
+                    st.error("❌ 至少保留一张工作表")
+
+    # ---------- 侧边栏：筛选器 ----------
+    st.sidebar.markdown("---")
+    st.sidebar.markdown("### 🔍 数据筛选")
+    time_choice = st.sidebar.multiselect(
+        "选择月份/季度（按时间顺序展示）", sheets,
+        default=sheets[-2:] if len(sheets) >= 2 else sheets)
+
+    all_groups = sorted({g for df0 in sheet_frames.values() for g in df0["分组"].unique()})
+    selected_groups = st.sidebar.multiselect("选择分组", all_groups, default=all_groups)
+
+    score_dimension = st.sidebar.radio(
+        "分数维度", ["自评分数", "互评分数", "双维度对比"], horizontal=True, index=0)
+    score_col = "自评值" if score_dimension == "自评分数" else "互评值"
+
+    view = st.sidebar.radio(
+        "切换视图",
+        ["趋势对比", "人员排名", "技能项分布", "分数热力图", "编辑数据"])
+
+    df = get_merged_df(sheet_frames, time_choice, selected_groups)
+
+    # ---------- 页面主体 ----------
+    st.title("📊 技能覆盖分析大屏")
+    st.markdown("---")
+
+    if df.empty:
+        st.warning("⚠️ 当前无可用数据，请检查文件与筛选条件")
         return
 
-    total_tasks = df0["明细"].nunique()
-    total_people = df0["员工"].nunique()
-    ps = df0.groupby("员工")["值"].sum()
-    top_person = ps.idxmax() if not ps.empty else ""
-    avg_score = round(ps.mean(), 1) if not ps.empty else 0
-    
-    # 计算总完成值
-    total_value = int(df0["值"].sum()) if not df0.empty else 0
+    # 指标卡片
+    c1, c2, c3, c4 = st.columns(4)
+    for col, val, label in [
+        (c1, df["员工"].nunique(), "参与人数"),
+        (c2, df["明细"].nunique(), "技能项总数"),
+        (c3, int(df["自评值"].sum()), "自评总分数"),
+        (c4, int(df["互评值"].sum()), "互评总分数"),
+    ]:
+        col.markdown(f'<div class="metric-card"><div class="metric-value">{val}</div>'
+                     f'<div class="metric-label">{label}</div></div>', unsafe_allow_html=True)
+    st.markdown("---")
 
-    # 使用5个指标卡片
-    c1, c2, c3, c4, c5 = st.columns(5)
-    
-    # 任务数卡片
-    c1.markdown(f"""
-        <div class='metric-card'>
-            <div class='metric-value'>{total_tasks}</div>
-            <div class='metric-label'>📋 任务总数</div>
-        </div>
-    """, unsafe_allow_html=True)
-    
-    # 参与人数卡片
-    c2.markdown(f"""
-        <div class='metric-card'>
-            <div class='metric-value'>{total_people}</div>
-            <div class='metric-label'>👥 参与人数</div>
-        </div>
-    """, unsafe_allow_html=True)
-    
-    # 总完成值卡片
-    c3.markdown(f"""
-        <div class='metric-card'>
-            <div class='metric-value'>{total_value}</div>
-            <div class='metric-label'>🎯 总完成值</div>
-        </div>
-    """, unsafe_allow_html=True)
-    
-    # 覆盖率最高人员卡片
-    c4.markdown(f"""
-        <div class='metric-card'>
-            <div class='metric-value'>{top_person[:8]}{'...' if len(top_person) > 8 else ''}</div>
-            <div class='metric-label'>🏆 最佳贡献者</div>
-        </div>
-    """, unsafe_allow_html=True)
-    
-    # 平均完成值卡片
-    c5.markdown(f"""
-        <div class='metric-card'>
-            <div class='metric-value'>{avg_score}</div>
-            <div class='metric-label'>📈 人均完成值</div>
-        </div>
-    """, unsafe_allow_html=True)
-    
-    st.markdown("<hr/>", unsafe_allow_html=True)
+    chosen_times = sorted([t for t in time_choice if t in sheet_frames], key=sheet_sort_key)
 
-# -------------------- 定义鲜艳的颜色列表 --------------------
-BRIGHT_COLORS = [
-    "#3498db", "#2ecc71", "#e74c3c", "#f39c12", "#9b59b6",
-    "#1abc9c", "#d35400", "#34495e", "#16a085", "#8e44ad"
-]
+    # ==================== 视图 1：趋势对比（曲线对比修复核心） ====================
+    if view == "趋势对比":
+        st.subheader("📈 趋势对比（曲线对比）")
+        if len(chosen_times) < 1:
+            st.info("请先在左侧选择至少 1 个时间点")
+            return
 
-# -------------------- 主页面 --------------------
-st.markdown("<h1 class='main-title'>📊 技能覆盖分析大屏</h1>", unsafe_allow_html=True)
+        sub = st.radio("对比口径", ["员工总分对比", "任务整体趋势", "个人成长曲线"],
+                       horizontal=True)
 
-if view == "编辑数据":
-    if not time_choice:
-        st.warning("⚠️ 请在左侧选择时间点（月或季）后再编辑数据")
-    elif len(time_choice) > 1:
-        st.warning("⚠️ 编辑数据时仅支持选择单个时间点，请重新选择！")
-    else:
-        show_cards(df)
-        
-        # 创建卡片容器
-        st.markdown("<div class='chart-container'>", unsafe_allow_html=True)
-        st.info("📝 你可以直接编辑下面的表格，修改完成后点击【保存】按钮。")
-        
-        sheet_name = time_choice[0]
-        try:
-            # 获取原始数据
-            original_df = st.session_state.sheet_frames[sheet_name].copy()
-            
-            display_df = df.copy()
-            edited_df = st.data_editor(display_df, num_rows="dynamic", use_container_width=True)
+        # 每个时间点固定颜色（按时间顺序取色，不随机）
+        color_map = {t: LINE_COLORS[i % len(LINE_COLORS)] for i, t in enumerate(chosen_times)}
 
-            col1, col2 = st.columns(2)
-            with col1:
-                if st.button("💾 保存修改", use_container_width=True):
-                    try:
-                        if selected_groups and "分组" in original_df.columns:
-                            mask = original_df["分组"].isin(selected_groups)
-                            original_df = original_df[~mask].reset_index(drop=True)
-                            final_df = pd.concat([original_df, edited_df], ignore_index=True)
-                        else:
-                            final_df = edited_df.copy()
-
-                        # 修复数量总和
-                        if "明细" in final_df.columns and "值" in final_df.columns:
-                            sum_df = (
-                                final_df.groupby("明细", as_index=False)["值"].sum()
-                                .rename(columns={"值": "数量总和"})
-                            )
-                            final_df = final_df.drop(columns=["数量总和"], errors="ignore")
-                            final_df = final_df.merge(sum_df, on="明细", how="left")
-
-                        # 更新session state
-                        st.session_state.sheet_frames[sheet_name] = final_df
-                        st.success(f"✅ 修改已保存到 {sheet_name}，仅更新选中分组数据")
-                        st.rerun()
-                        
-                    except Exception as e:
-                        st.error(f"❌ 保存失败：{e}")
-            with col2:
-                if st.button("🔄 重置数据", use_container_width=True):
-                    st.rerun()
-        except Exception as e:
-            st.error(f"⚠️ 加载编辑数据失败：{e}")
-        st.markdown("</div>", unsafe_allow_html=True)
-
-elif view == "大屏轮播":
-    if not time_choice:
-        st.warning("⚠️ 请在左侧选择时间点（月或季）后查看大屏轮播")
-    else:
-        st_autorefresh(interval=10000, key="aut")
-        show_cards(df)
-        
-        # 创建卡片容器
-        st.markdown("<div class='chart-container'>", unsafe_allow_html=True)
-        secs = [("完成排名", chart_total(df)),
-                ("任务对比", chart_stack(df)),
-                ("热力图", chart_heat(df))]
-        t, op = secs[int(time.time() / 10) % len(secs)]
-        st.subheader(f"📈 {t}")
-        if isinstance(op, go.Figure):
-            st.plotly_chart(op, use_container_width=True)
-        else:
-            st.markdown('<div class="heatmap-container">', unsafe_allow_html=True)
-            st_echarts(op, height="600px", theme="light")
-            st.markdown('</div>', unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
-
-elif view == "单页模式":
-    if not time_choice:
-        st.warning("⚠️ 请在左侧选择时间点（月或季）后查看单页模式")
-    else:
-        show_cards(df)
-        
-        # 创建卡片容器
-        st.markdown("<div class='chart-container'>", unsafe_allow_html=True)
-        choice = st.sidebar.selectbox("单页查看", sections_names, index=0)
-        mapping = {
-            "人员完成任务数量排名": chart_total(df),
-            "任务对比（堆叠柱状图）": chart_stack(df),
-            "任务-人员热力图": chart_heat(df)
-        }
-        chart_func = mapping.get(choice, chart_total(df))
-        
-        st.subheader(f"📊 {choice}")
-        if isinstance(chart_func, go.Figure):
-            st.plotly_chart(chart_func, use_container_width=True)
-        else:
-            st.markdown('<div class="heatmap-container">', unsafe_allow_html=True)
-            st_echarts(chart_func, height="600px", theme="light")
-            st.markdown('</div>', unsafe_allow_html=True)
-        st.markdown("</div>", unsafe_allow_html=True)
-
-elif view == "显示所有视图":
-    if not time_choice:
-        st.warning("⚠️ 请在左侧选择时间点（月或季）后查看所有视图")
-    else:
-        show_cards(df)
-        charts = [("完成排名", chart_total(df)),
-                  ("任务对比（堆叠柱状图）", chart_stack(df)),
-                  ("热图", chart_heat(df))]
-        
-        for label, f in charts:
-            # 每个图表一个卡片容器
-            st.markdown("<div class='chart-container'>", unsafe_allow_html=True)
-            st.subheader(f"📊 {label}")
-            if isinstance(f, go.Figure):
-                st.plotly_chart(f, use_container_width=True)
-            else:
-                st.markdown('<div class="heatmap-container">', unsafe_allow_html=True)
-                st_echarts(f, height="600px", theme="light")
-                st.markdown('</div>', unsafe_allow_html=True)
-            st.markdown("</div>", unsafe_allow_html=True)
-
-elif view == "能力分析":
-    if not time_choice:
-        st.warning("⚠️ 请在左侧选择时间点（月或季）后查看能力分析")
-    else:
-        show_cards(df)
-        
-        st.markdown("<div class='chart-container'>", unsafe_allow_html=True)
-        st.subheader("📈 能力分析")
-        employees = df["员工"].unique().tolist()
-        selected_emps = st.sidebar.multiselect("选择员工（图1显示）", employees, default=employees[:min(5, len(employees))])
-        tasks = df["明细"].unique().tolist()
-        
-        # 限制显示的任务数量
-        if len(tasks) > 20:
-            tasks = tasks[:20]
-            st.info(f"⚠️ 任务数量较多，已限制显示前20个任务（总计 {len(df['明细'].unique())} 个任务）")
-
-        fig1, fig2, fig3 = go.Figure(), go.Figure(), go.Figure()
-        sheet_color_map = {}
-        for idx, sheet in enumerate(time_choice):
-            sheet_color_map[sheet] = BRIGHT_COLORS[idx % len(BRIGHT_COLORS)]
-
-        emp_color_idx = 0
-        for sheet in time_choice:
-            df_sheet = get_merged_df([sheet], selected_groups)
-            df_sheet = df_sheet[df_sheet["明细"] != "分数总和"]
-            if not df_sheet.empty:
-                df_pivot = df_sheet.pivot(index="明细", columns="员工", values="值").fillna(0)
-
-                for emp in selected_emps:
-                    if emp in df_pivot.columns:
-                        fig1.add_trace(go.Scatter(
-                            x=tasks,
-                            y=df_pivot[emp].reindex(tasks, fill_value=0),
-                            mode="lines+markers",
-                            name=f"{sheet}-{emp}",
-                            line=dict(color=BRIGHT_COLORS[emp_color_idx % len(BRIGHT_COLORS)], width=2.5),
-                            marker=dict(size=7)
-                        ))
-                        emp_color_idx += 1
-
-                fig2.add_trace(go.Scatter(
-                    x=tasks,
-                    y=df_pivot.sum(axis=1).reindex(tasks, fill_value=0),
-                    mode="lines+markers",
-                    name=sheet,
-                    line=dict(color=sheet_color_map[sheet], width=2.5),
-                    marker=dict(size=7)
+        if sub == "员工总分对比":
+            # X=员工，一条线=一个时间点；员工按 分组+姓名 排序；缺席的时间点断开
+            emp_order = (df[["员工", "分组"]].drop_duplicates()
+                         .sort_values(["分组", "员工"])["员工"].tolist())
+            fig = go.Figure()
+            for t in chosen_times:
+                tdf = sheet_frames[t]
+                if selected_groups:
+                    tdf = tdf[tdf["分组"].isin(selected_groups)]
+                totals = tdf.groupby("员工")[score_col].sum()
+                y = [float(totals.get(e)) if e in totals.index else None for e in emp_order]
+                fig.add_trace(go.Scatter(
+                    x=emp_order, y=y, name=t, mode="lines+markers",
+                    line=dict(color=color_map[t], width=3),
+                    marker=dict(size=8),
+                    connectgaps=False,  # 关键修复：缺席员工断线，不再画出误导性乱线
                 ))
+            fig.update_xaxes(title="员工", tickangle=-30)
+            fig.update_yaxes(title="总分", rangemode="tozero")
+            st.plotly_chart(base_layout(fig, 560), use_container_width=True)
+            st.caption("💡 某时间点没有该员工时线条自动断开（表示当时未入职/未参与），不再强行连线。")
 
-                fig3.add_trace(go.Bar(
-                    x=df_pivot.columns,
-                    y=df_pivot.sum(axis=0),
-                    name=sheet,
-                    marker=dict(color=sheet_color_map[sheet]),
-                    width=0.25,
+        elif sub == "任务整体趋势":
+            # X=技能项，一条线=一个时间点
+            topn = st.slider("展示总分最高的前 N 个技能项", 5, 60, 25)
+            task_total = df.groupby("明细")[score_col].sum().sort_values(ascending=False)
+            task_order = task_total.head(topn).index.tolist()
+            fig = go.Figure()
+            for t in chosen_times:
+                tdf = sheet_frames[t]
+                if selected_groups:
+                    tdf = tdf[tdf["分组"].isin(selected_groups)]
+                sums = tdf.groupby("明细")[score_col].sum()
+                y = [float(sums.get(k)) if k in sums.index else None for k in task_order]
+                fig.add_trace(go.Scatter(
+                    x=task_order, y=y, name=t, mode="lines+markers",
+                    line=dict(color=color_map[t], width=3),
+                    marker=dict(size=7), connectgaps=False,
                 ))
+            fig.update_xaxes(title="技能项", tickangle=-45)
+            fig.update_yaxes(title="团队总分", rangemode="tozero")
+            st.plotly_chart(base_layout(fig, 620), use_container_width=True)
 
-        fig1.update_layout(
-            title="员工任务完成情况",
-            template="plotly_white",
-            font=dict(size=12),
-            legend=dict(orientation="h", yanchor="bottom", y=-0.3, xanchor="center", x=0.5),
-            height=600,
-            plot_bgcolor='white',
-            paper_bgcolor='white'
+        else:  # 个人成长曲线
+            # X=时间点（时间顺序），一条线=一个员工 —— 真正的纵向成长对比
+            all_emps = sorted(df["员工"].unique().tolist())
+            picked = st.multiselect("选择要对比的员工", all_emps, default=all_emps[:6])
+            if not picked:
+                st.info("请选择至少 1 名员工")
+                return
+            fig = go.Figure()
+            for i, emp in enumerate(picked):
+                y = []
+                for t in chosen_times:
+                    tdf = sheet_frames[t]
+                    sub_df = tdf[tdf["员工"] == emp]
+                    y.append(float(sub_df[score_col].sum()) if not sub_df.empty else None)
+                fig.add_trace(go.Scatter(
+                    x=chosen_times, y=y, name=emp, mode="lines+markers",
+                    line=dict(color=LINE_COLORS[i % len(LINE_COLORS)], width=3),
+                    marker=dict(size=9), connectgaps=False,
+                ))
+            fig.update_xaxes(title="时间点", type="category")
+            fig.update_yaxes(title="总分", rangemode="tozero")
+            st.plotly_chart(base_layout(fig, 560), use_container_width=True)
+
+    # ==================== 视图 2：人员排名 ====================
+    elif view == "人员排名":
+        st.subheader("📈 人员分数排名")
+        fig = go.Figure()
+        if score_dimension == "双维度对比":
+            emp_stats = (df.groupby("员工")[["自评值", "互评值"]].sum().reset_index()
+                         .sort_values("自评值", ascending=False))
+            fig.add_trace(go.Bar(x=emp_stats["员工"], y=emp_stats["自评值"],
+                                 name="自评", marker_color="#4cc9f0"))
+            fig.add_trace(go.Bar(x=emp_stats["员工"], y=emp_stats["互评值"],
+                                 name="互评", marker_color="#f72585"))
+            fig.update_layout(barmode="group")
+        else:
+            emp_stats = (df.groupby("员工")[score_col].sum()
+                         .sort_values(ascending=False).reset_index())
+            fig.add_trace(go.Bar(x=emp_stats["员工"], y=emp_stats[score_col],
+                                 name=score_dimension, marker_color="#4cc9f0",
+                                 text=emp_stats[score_col], textposition="outside"))
+        fig.update_xaxes(title="员工", tickangle=-30)
+        fig.update_yaxes(title="总分", rangemode="tozero")
+        st.plotly_chart(base_layout(fig, 520), use_container_width=True)
+
+    # ==================== 视图 3：技能项分布 ====================
+    elif view == "技能项分布":
+        st.subheader("📋 各技能项分数分布")
+        agg_df = df.groupby(["明细", "员工"], as_index=False)[[score_col]].sum()
+        task_order = (agg_df.groupby("明细")[score_col].sum()
+                      .sort_values(ascending=False).index.tolist())
+        fig = go.Figure()
+        for i, emp in enumerate(sorted(agg_df["员工"].unique())):
+            sub = agg_df[agg_df["员工"] == emp].set_index("明细").reindex(task_order)
+            fig.add_trace(go.Bar(
+                x=task_order, y=sub[score_col].fillna(0), name=emp,
+                marker_color=LINE_COLORS[i % len(LINE_COLORS)],
+            ))
+        fig.update_layout(barmode="stack")
+        fig.update_xaxes(title="技能项", tickangle=-45)
+        fig.update_yaxes(title="分数", rangemode="tozero")
+        st.plotly_chart(base_layout(fig, 640), use_container_width=True)
+
+    # ==================== 视图 4：分数热力图 ====================
+    elif view == "分数热力图":
+        st.subheader("🔥 人员-技能项分数热力图")
+        pivot_df = df.pivot_table(index="员工", columns="明细", values=score_col,
+                                  aggfunc="sum", fill_value=0)
+        if pivot_df.empty:
+            st.info("暂无有效数据")
+        else:
+            fig = go.Figure(data=go.Heatmap(
+                z=pivot_df.values,
+                x=pivot_df.columns.tolist(),
+                y=pivot_df.index.tolist(),
+                colorscale=[[0, "#e6f7ff"], [0.4, "#99c2ff"],
+                            [0.7, "#4cc9f0"], [1, "#0066cc"]],
+                text=pivot_df.values, texttemplate="%{text}",
+                hovertemplate="员工:%{y}<br>技能:%{x}<br>分数:%{z}<extra></extra>",
+            ))
+            fig.update_xaxes(tickangle=-45)
+            st.plotly_chart(base_layout(fig, 700), use_container_width=True)
+
+    # ==================== 视图 5：编辑数据 ====================
+    elif view == "编辑数据":
+        st.subheader("✏️ 编辑数据")
+        if len(chosen_times) != 1:
+            st.info("编辑模式下请只选择 1 个时间点")
+            return
+        t = chosen_times[0]
+        edit_df = sheet_frames[t].copy()
+        edited = st.data_editor(
+            edit_df[["明细", "员工", "分组", "自评值", "互评值"]],
+            num_rows="dynamic", use_container_width=True, height=560,
+            key=f"editor_{t}",
         )
+        if st.button(f"💾 保存对 {t} 的修改", use_container_width=True):
+            try:
+                edited["自评值"] = pd.to_numeric(edited["自评值"], errors="coerce").fillna(0)
+                edited["互评值"] = pd.to_numeric(edited["互评值"], errors="coerce").fillna(0)
+                sheet_frames[t] = normalize_sheet_df(edited, t)
+                save_all_sheets(SAVE_FILE, sheet_frames)
+                st.success(f"✅ {t} 已保存（文本已自动清洗，不会乱码）")
+                st.rerun()
+            except Exception as e:
+                st.error(f"❌ 保存失败: {e}")
 
-        fig2.update_layout(
-            title="任务整体完成度趋势",
-            template="plotly_white",
-            font=dict(size=12),
-            legend=dict(orientation="h", yanchor="bottom", y=-0.3, xanchor="center", x=0.5),
-            height=600,
-            plot_bgcolor='white',
-            paper_bgcolor='white'
-        )
 
-        fig3.update_layout(
-            title="员工整体完成度对比",
-            template="plotly_white",
-            font=dict(size=12),
-            barmode="group",
-            bargap=0.25,
-            bargroupgap=0.005,
-            legend=dict(orientation="h", yanchor="bottom", y=-0.3, xanchor="center", x=0.5),
-            height=600,
-            xaxis=dict(
-                tickangle=45,
-                tickfont=dict(size=10)
-            ),
-            yaxis=dict(
-                tickfont=dict(size=10)
-            ),
-            plot_bgcolor='white',
-            paper_bgcolor='white'
-        )
-
-        st.plotly_chart(fig1, use_container_width=True)
-        st.plotly_chart(fig2, use_container_width=True)
-        st.plotly_chart(fig3, use_container_width=True)
-        st.markdown("</div>", unsafe_allow_html=True)
+if __name__ == "__main__":
+    main()
